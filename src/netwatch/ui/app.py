@@ -65,7 +65,7 @@ class NetWatchApp:
             print(banner)
             print(style("  Main menu", bold=True))
             for key, label, _action in options:
-                print(f"   {style(key, color='\\x1b[36m', bold=True)}) {label}")
+                print(f"   {style(key, color=_CYAN, bold=True)}) {label}")
             print()
             try:
                 choice = ask("Select an option", hint="type the number/letter and press Enter")
@@ -576,7 +576,7 @@ class NetWatchApp:
         print()
         net = info.collect_network_info()
         core_label = net.gateway or net.local_ip or "Local Network"
-        print(f"  {style('[ Core ]', color='\\x1b[36m', bold=True)} {core_label}")
+        print(f"  {style('[ Core ]', color=_CYAN, bold=True)} {core_label}")
         print()
         devices = [d for d in self.store.all() if d.enabled]
         if not devices:
