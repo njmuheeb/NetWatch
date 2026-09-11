@@ -89,9 +89,9 @@ TCP/IP fundamentals, not to replace enterprise monitoring platforms.
 Connectivity test output:
 
 ```
-  Target : 172.30.171.168  (ipv4)
-  DNS    : 172.30.171.168
-  Pinging 172.30.171.168 with 4 requests...
+  Target : 192.0.2.1  (ipv4)
+  DNS    : 192.0.2.1
+  Pinging 192.0.2.1 with 4 requests...
 
   Result : ONLINE
   Packets   : 4/4 replies
@@ -301,19 +301,19 @@ Sample of a generated HTML report (structure; your numbers will differ):
 
 ```
 NetWatch — Network Health Report
-Generated 2026-09-07T18:06:07 · NetWatch v1.0.0 · host Muheeb
+Generated 2026-09-07T18:06:07 · NetWatch v1.0.0 · host Example-Host
 
 [3 devices] [2 online] [1 offline] [0 warning] [avg latency 5.5 ms]
 
 System information
-  Hostname: Muheeb · OS: Windows 11 · Machine: AMD64
+  Hostname: Example-Host · OS: Windows 11 · Machine: AMD64
 Network information
-  IP 172.30.171.3 /24 · Gateway 172.30.171.168 · DNS 172.30.171.168
+  IP 192.0.2.10 /24 · Gateway 192.0.2.1 · DNS 192.0.2.53
 
 Monitored devices
-  ONLINE   Gateway       172.30.171.168   Router    uptime 80%  avg 6.0 ms
-  ONLINE   Localhost     127.0.0.1        PC        uptime 80%  avg 0.0 ms
-  OFFLINE  Unreachable   172.30.171.200   Server    uptime 0%
+  ONLINE   Gateway       192.0.2.1   Router    uptime 80%  avg 6.0 ms
+  ONLINE   Localhost     192.0.2.10        PC        uptime 80%  avg 0.0 ms
+  OFFLINE  Unreachable   198.51.100.10   Server    uptime 0%
 
 Connectivity results (live) · Port check results · Troubleshooting findings
 ```
