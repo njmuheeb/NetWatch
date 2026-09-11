@@ -1,0 +1,427 @@
+"""Unit tests for the networking layer.
+
+Everything here runs offline: ping output parsing, validators, DNS and
+port logic are tested with synthetic data / mocks. The only "real" I/O is
+a loopback TCP listener used to verify the open/closed port states.
+"""
+
+import socket
+import subprocess
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from netwatch.network import dns_utils, ports, validators
+from netwatch.network.info import (
+    compute_ipv4_details,
+    interfaces_from_windows,
+    parse_linux_addrs,
+    parse_linux_links,
+    parse_linux_routes,
+    parse_windows_ipconfig,
+)
+from netwatch.network.ping import parse_ping_output, ping
+
+
+# ---------------------------------------------------------------------------
+# Validators
+# ---------------------------------------------------------------------------
+class TestValidators:
+    def test_valid_ipv4(self):
+        assert validators.validate_ipv4("192.168.1.1")
+        assert validators.validate_ipv4("0.0.0.0")
+        assert validators.validate_ipv4("255.255.255.255")
+
+    def test_invalid_ipv4(self):
+        assert not validators.validate_ipv4("999.1.1.1")
+        assert not validators.validate_ipv4("192.168.1")
+        assert not validators.validate_ipv4("192.168.1.1.1")
+        assert not validators.validate_ipv4("hello")
+        assert not validators.validate_ipv4("")
+        assert not validators.validate_ipv4(None)
+
+    def test_valid_hostnames(self):
+        for host in ("localhost", "router", "core-switch-01", "www.example.com",
+                     "mail.server.local", "HOST-2.Example.COM"):
+            assert validators.validate_hostname(host), host
+
+    def test_invalid_hostnames(self):
+        for host in ("-bad.com", "bad-.com", "has space.com", "under_score.local",
+                     "a" * 64 + ".com", "..", ""):
+            assert not validators.validate_hostname(host), host
+
+    def test_classify_target(self):
+        assert validators.classify_target("10.0.0.1") == "ipv4"
+        assert validators.classify_target("example.com") == "hostname"
+        assert validators.classify_target("not a target") == "invalid"
+        assert validators.classify_target("") == "invalid"
+
+    def test_validate_target_rejects_dangerous_input(self):
+        # URLs, paths, CIDR blocks, command separators and metacharacters must
+        # never be accepted (they are never passed to a shell, but rejecting
+        # them early keeps the toolkit honest and safe).
+        # Note: "10.0.0.1-10.0.0.5" is intentionally NOT here - it is a
+        # syntactically valid hostname (dashes are legal) and simply fails DNS.
+        for bad in ("http://example.com", "example.com/path", "10.0.0.0/24",
+                    "& whoami", "ping 8.8.8.8", "x; rm -rf /", "192.168.1.1;ls",
+                    "10.0.0.1..10.0.0.5", "evil..com"):
+            ok, _ = validators.validate_target(bad)
+            assert not ok, bad
+
+    def test_validate_target_accepts_clean(self):
+        assert validators.validate_target("10.1.2.3")[0]
+        assert validators.validate_target("server-01.lan")[0]
+
+    def test_validate_port(self):
+        assert validators.validate_port("443") == 443
+        assert validators.validate_port("1") == 1
+        assert validators.validate_port("65535") == 65535
+        assert validators.validate_port("0") is None
+        assert validators.validate_port("65536") is None
+        assert validators.validate_port("abc") is None
+
+    def test_sanitize_target(self):
+        assert validators.sanitize_target("  8.8.8.8  ") == "8.8.8.8"
+        assert validators.sanitize_target("exa<mple>.com") == "example.com"
+
+
+# ---------------------------------------------------------------------------
+# Ping output parsing (Windows + Linux sample output)
+# ---------------------------------------------------------------------------
+WIN_ONLINE = """\
+Pinging 192.168.1.1 with 32 bytes of data:
+Reply from 192.168.1.1: bytes=32 time=1ms TTL=64
+Reply from 192.168.1.1: bytes=32 time=2ms TTL=64
+Reply from 192.168.1.1: bytes=32 time=1ms TTL=64
+Reply from 192.168.1.1: bytes=32 time=3ms TTL=64
+
+Ping statistics for 192.168.1.1:
+    Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),
+Approximate round trip times in milli-seconds:
+    Minimum = 1ms, Maximum = 3ms, Average = 2ms
+"""
+
+WIN_PARTIAL = """\
+Pinging 10.0.0.9 with 32 bytes of data:
+Reply from 10.0.0.9: bytes=32 time=5ms TTL=64
+Request timed out.
+Reply from 10.0.0.9: bytes=32 time=6ms TTL=64
+Request timed out.
+
+Ping statistics for 10.0.0.9:
+    Packets: Sent = 4, Received = 2, Lost = 2 (50% loss),
+Approximate round trip times in milli-seconds:
+    Minimum = 5ms, Maximum = 6ms, Average = 5ms
+"""
+
+WIN_OFFLINE = """\
+Pinging 10.0.0.99 with 32 bytes of data:
+Request timed out.
+Request timed out.
+Request timed out.
+Request timed out.
+
+Ping statistics for 10.0.0.99:
+    Packets: Sent = 4, Received = 0, Lost = 4 (100% loss),
+"""
+
+WIN_UNREACHABLE = """\
+Pinging 10.0.0.99 with 32 bytes of data:
+Reply from 192.168.1.1: Destination host unreachable.
+Reply from 192.168.1.1: Destination host unreachable.
+
+Ping statistics for 10.0.0.99:
+    Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),
+"""
+
+LINUX_ONLINE = """\
+PING example.com (93.184.216.34) 56(84) bytes of data.
+64 bytes from 93.184.216.34 (93.184.216.34): icmp_seq=1 ttl=56 time=11.2 ms
+64 bytes from 93.184.216.34 (93.184.216.34): icmp_seq=2 ttl=56 time=10.8 ms
+
+--- example.com ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1001ms
+rtt min/avg/max/mdev = 10.800/11.000/11.200/0.200 ms
+"""
+
+
+class TestPingParser:
+    def test_windows_online(self):
+        parsed = parse_ping_output(WIN_ONLINE, platform_hint="win")
+        assert parsed is not None
+        assert parsed.sent == 4
+        assert parsed.received == 4
+        assert parsed.loss_pct == 0.0
+        assert parsed.min_ms == 1
+        assert parsed.avg_ms == 2
+        assert parsed.max_ms == 3
+
+    def test_windows_partial_loss(self):
+        parsed = parse_ping_output(WIN_PARTIAL, platform_hint="win")
+        assert parsed.sent == 4
+        assert parsed.received == 2
+        assert parsed.loss_pct == 50.0
+
+    def test_windows_offline(self):
+        parsed = parse_ping_output(WIN_OFFLINE, platform_hint="win")
+        assert parsed is not None
+        assert parsed.received == 0
+        assert parsed.loss_pct == 100.0
+
+    def test_windows_unreachable_marker_forces_offline(self):
+        parsed = parse_ping_output(WIN_UNREACHABLE, platform_hint="win")
+        assert parsed.received == 0  # destination host unreachable counts as failure
+
+    def test_linux_online(self):
+        parsed = parse_ping_output(LINUX_ONLINE, platform_hint="posix")
+        assert parsed is not None
+        assert parsed.sent == 2
+        assert parsed.received == 2
+        assert parsed.loss_pct == 0.0
+        assert parsed.avg_ms == pytest.approx(11.0, abs=0.01)
+        assert parsed.min_ms == pytest.approx(10.8, abs=0.01)
+
+    def test_empty_output(self):
+        assert parse_ping_output("", platform_hint="win") is None
+
+
+class TestPingFunction:
+    def _run(self, stdout, returncode=0):
+        proc = SimpleNamespace(returncode=returncode, stdout=stdout)
+        return lambda command: proc
+
+    def test_ping_online(self):
+        result = ping("192.168.1.1", executor=self._run(WIN_ONLINE))
+        assert result.ok
+        assert result.status == "ONLINE"
+        assert result.received == 4
+        assert result.avg_ms == 2
+
+    def test_ping_offline(self):
+        result = ping("10.0.0.99", executor=self._run(WIN_OFFLINE, returncode=1))
+        assert not result.ok
+        assert result.status == "OFFLINE"
+        assert result.received == 0
+        assert result.packet_loss_pct == 100.0
+
+    def test_ping_tool_missing(self):
+        def raise_missing(command):
+            raise FileNotFoundError("ping")
+
+        result = ping("10.0.0.1", executor=raise_missing)
+        assert result.status == "ERROR"
+        assert "not found" in result.error
+
+
+# ---------------------------------------------------------------------------
+# DNS helpers (socket mocked)
+# ---------------------------------------------------------------------------
+class TestDns:
+    def test_resolve_hostname_success(self, monkeypatch):
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),  # duplicate
+        ]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: infos)
+        result = dns_utils.resolve_hostname("example.com")
+        assert result.resolved
+        assert result.addresses == ["93.184.216.34"]
+
+    def test_resolve_hostname_failure(self, monkeypatch):
+        def fail(*a, **k):
+            raise socket.gaierror(-2, "Name or service not known")
+
+        monkeypatch.setattr(socket, "getaddrinfo", fail)
+        result = dns_utils.resolve_hostname("no-such-host.invalid")
+        assert not result.resolved
+        assert "resolved" in result.error.lower()
+
+    def test_resolve_to_ip_passthrough(self, monkeypatch):
+        def fail(*a, **k):
+            raise AssertionError("IP literals must not hit the resolver")
+
+        monkeypatch.setattr(socket, "getaddrinfo", fail)
+        result = dns_utils.resolve_to_ip("192.168.1.1")
+        assert result.resolved
+        assert result.addresses == ["192.168.1.1"]
+
+    def test_reverse_lookup_failure_is_none(self, monkeypatch):
+        def fail(*a, **k):
+            raise socket.herror("not found")
+
+        monkeypatch.setattr(socket, "gethostbyaddr", fail)
+        assert dns_utils.reverse_lookup("192.168.1.1") is None
+
+    def test_reverse_lookup_success(self, monkeypatch):
+        monkeypatch.setattr(socket, "gethostbyaddr", lambda *a, **k: ("router.local", [], []))
+        assert dns_utils.reverse_lookup("192.168.1.1") == "router.local"
+
+
+# ---------------------------------------------------------------------------
+# Port checking (loopback TCP only, no external network)
+# ---------------------------------------------------------------------------
+class TestPorts:
+    class _FakeSocket:
+        """Simulates a TCP socket for deterministic closed/timeout states."""
+
+        def __init__(self, family=None, kind=None, connect_error=None, connect_timeout=False):
+            self._connect_error = connect_error
+            self._connect_timeout = connect_timeout
+            self._connected = False
+            self._timeout = None
+
+        def settimeout(self, value):
+            self._timeout = value
+
+        def connect(self, addr):
+            if self._connect_timeout:
+                raise socket.timeout("timed out")
+            if self._connect_error is not None:
+                raise self._connect_error
+            self._connected = True
+
+        def recv(self, size):
+            raise socket.timeout  # no banner in tests
+
+        def close(self):
+            pass
+
+    @pytest.fixture()
+    def open_port(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        stop = threading.Event()
+
+        def accept_loop():
+            server.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                    conn.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        thread = threading.Thread(target=accept_loop, daemon=True)
+        thread.start()
+        yield port
+        stop.set()
+        server.close()
+
+    def test_open_port(self, open_port):
+        result = ports.check_port("127.0.0.1", open_port, timeout_sec=2)
+        assert result.status == "open"
+
+    def test_closed_port(self, monkeypatch):
+        refused = OSError(socket.errno.ECONNREFUSED, "Connection refused")
+        monkeypatch.setattr(
+            socket, "socket",
+            lambda *a, **k: self._FakeSocket(connect_error=refused),
+        )
+        result = ports.check_port("127.0.0.1", 443, timeout_sec=2)
+        assert result.status == "closed"
+
+    def test_timeout_port(self, monkeypatch):
+        monkeypatch.setattr(
+            socket, "socket",
+            lambda *a, **k: self._FakeSocket(connect_timeout=True),
+        )
+        result = ports.check_port("127.0.0.1", 443, timeout_sec=2)
+        assert result.status == "timeout"
+
+    def test_service_name_known(self):
+        assert ports.service_name(443) == "HTTPS"
+        assert ports.service_name(22) == "SSH"
+        assert ports.service_name(3389) == "RDP"
+
+    def test_default_ports(self):
+        listed = ports.default_ports()
+        assert 22 in listed and 443 in listed and 3389 in listed
+
+    def test_check_ports_returns_list(self, open_port):
+        results = ports.check_ports("127.0.0.1", [open_port, 443], timeout_sec=2)
+        assert len(results) == 2
+        by_port = {r.port: r for r in results}
+        assert by_port[open_port].status == "open"
+
+
+# ---------------------------------------------------------------------------
+# Interface parsers (pure, offline)
+# ---------------------------------------------------------------------------
+IPCONFIG_SAMPLE = """\
+Windows IP Configuration
+
+   Host Name . . . . . . . . . . . . : my-pc
+
+Ethernet adapter Ethernet0:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Physical Address. . . . . . . . . : 00-15-5D-01-02-03
+
+Wireless LAN adapter Wi-Fi:
+
+   Description . . . . . . . . . . . : WLAN Adapter
+   Physical Address. . . . . . . . . : A0-47-D7-2C-E9-30
+   IPv4 Address. . . . . . . . . . . : 192.168.1.42(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 192.168.1.1
+   DNS Servers . . . . . . . . . . . : 192.168.1.1
+                                       8.8.8.8
+"""
+
+LINUX_ADDRS = """\
+1: lo    inet 127.0.0.1/8 scope host lo
+2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global dynamic eth0
+2: eth0    inet6 fe80::215:5dff:fe01:203/64 scope link
+"""
+
+LINUX_LINKS = """\
+2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\\    link/ether 00:15:5d:01:02:03 brd ff:ff:ff:ff:ff:ff
+"""
+
+LINUX_ROUTES = """\
+default via 10.0.0.1 dev eth0 proto dhcp metric 100
+"""
+
+
+class TestInterfaceParsers:
+    def test_parse_windows_ipconfig(self):
+        records = parse_windows_ipconfig(IPCONFIG_SAMPLE)
+        assert len(records) == 2
+        wifi = next(r for r in records if r["name"] == "Wi-Fi")
+        assert wifi["fields"]["IPv4 Address"] == ["192.168.1.42(Preferred)"]
+        assert wifi["fields"]["DNS Servers"] == ["192.168.1.1 8.8.8.8"]
+
+    def test_interfaces_from_windows(self):
+        records = parse_windows_ipconfig(IPCONFIG_SAMPLE)
+        interfaces = interfaces_from_windows(records)
+        assert len(interfaces) == 2
+        wifi = next(i for i in interfaces if i["name"] == "Wi-Fi")
+        assert wifi["mac"] == "a0:47:d7:2c:e9:30"
+        assert wifi["ipv4"][0]["address"] == "192.168.1.42"
+        assert wifi["ipv4"][0]["prefix"] == 24
+        assert wifi["gateway"] == "192.168.1.1"
+        assert wifi["dns"] == ["192.168.1.1", "8.8.8.8"]
+
+    def test_parse_linux(self):
+        addrs = parse_linux_addrs(LINUX_ADDRS)
+        assert addrs["eth0"][0]["address"] == "10.0.0.5"
+        assert addrs["eth0"][0]["prefix"] == 24
+        links = parse_linux_links(LINUX_LINKS)
+        assert links["eth0"] == "00:15:5d:01:02:03"
+        routes = parse_linux_routes(LINUX_ROUTES)
+        assert routes["eth0"] == "10.0.0.1"
+
+    def test_compute_ipv4_details(self):
+        details = compute_ipv4_details("192.168.1.42", "255.255.255.0")
+        assert details["prefix"] == 24
+        assert details["network"] == "192.168.1.0"
+        assert details["broadcast"] == "192.168.1.255"
+
+    def test_compute_ipv4_details_invalid(self):
+        details = compute_ipv4_details("not-an-ip", "255.255.255.0")
+        assert details["prefix"] is None

@@ -1,0 +1,10 @@
+# ------------------------------------------------------------------
+# NetWatch is intentionally dependency-free at runtime:
+# it uses ONLY the Python 3 standard library.
+#
+# The single development dependency below is only needed when running
+# the automated test suite. Install it with:
+#     pip install -r requirements.txt
+# or simply:      pip install pytest
+# ------------------------------------------------------------------
+pytest>=7.4

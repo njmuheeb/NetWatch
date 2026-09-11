@@ -1,0 +1,45 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- Secrets / environment ----
+.env
+.env.local
+
+# ---- Application runtime data ----
+# Never commit monitored devices, logs or reports that may contain
+# internal addressing information.
+data/
+logs/*
+!logs/.gitkeep
+reports/*
+!reports/.gitkeep
+
+# ---- Editor / OS ----
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+# NetWatch runtime output
+logs/*
+!logs/.gitkeep
+
+reports/*
+!reports/.gitkeep
