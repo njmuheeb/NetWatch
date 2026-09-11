@@ -675,8 +675,9 @@ class NetWatchApp:
         print(style("  Report written to:", _GREEN))
         for path in paths.get("csv", []) if isinstance(paths.get("csv"), list) else []:
             print(f"    {path}")
-        for key in ("json", "html"):
-            print(f"    {paths[key]}")
+        for key in ("json", "html", "xlsx"):
+            if paths.get(key):
+                print(f"    {paths[key]}")
         print(style(
             "  Tip: open the .html file in a browser for a styled dashboard view.",
             dim=True,

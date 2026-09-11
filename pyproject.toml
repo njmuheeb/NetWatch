@@ -32,10 +32,10 @@ classifiers = [
     "Topic :: System :: Networking :: Monitoring",
     "Topic :: System :: Networking",
 ]
-dependencies = []
+dependencies = ["openpyxl>=3.1"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4"]
+dev = ["pytest>=7.4", "openpyxl>=3.1"]
 
 [project.scripts]
 netwatch = "netwatch.main:main"

@@ -1,7 +1,8 @@
 """Report generation service.
 
 Builds a complete, timestamped network-health report and exports it as
-JSON, CSV and a self-contained HTML document. Data collection runs live
+JSON, CSV, a self-contained HTML document and (when ``openpyxl`` is
+installed) a native Excel workbook. Data collection runs live
 checks only against devices present in the user's authorized device store.
 
 The heavy lifting (checks, findings) is delegated to the troubleshooting
@@ -28,6 +29,20 @@ from ..network.info import NetInfo, collect_network_info
 from .templates import render_html
 
 logger = logging.getLogger("netwatch.reports.service")
+
+# Column layout shared by the CSV and XLSX exports.
+DEVICE_FIELDS = [
+    "name", "ip", "device_type", "description", "enabled", "status",
+    "uptime_pct", "last_latency_ms", "avg_latency_ms", "last_packet_loss_pct",
+    "total_checks", "success_checks", "failed_checks", "consecutive_failures",
+    "last_success", "last_failure", "last_check",
+]
+CONNECTIVITY_FIELDS = [
+    "host", "target", "resolved_ip", "status", "sent", "received",
+    "packet_loss_pct", "min_ms", "avg_ms", "max_ms", "error", "checked_at",
+]
+PORT_FIELDS = ["host", "target", "port", "service", "status", "banner", "detail"]
+FINDING_FIELDS = ["target", "severity", "title", "detail", "suggestions"]
 
 
 def _timestamp_stem(now: Optional[datetime.datetime] = None) -> str:
@@ -229,32 +244,12 @@ def write_csv(data: Dict[str, Any], directory: str, stem: str) -> List[str]:
                 writer.writerow({key: "" if row.get(key) is None else row.get(key) for key in fieldnames})
         written.append(path)
 
-    _dump(
-        f"{stem}_devices.csv",
-        [
-            "name", "ip", "device_type", "description", "enabled", "status",
-            "uptime_pct", "last_latency_ms", "avg_latency_ms", "last_packet_loss_pct",
-            "total_checks", "success_checks", "failed_checks", "consecutive_failures",
-            "last_success", "last_failure", "last_check",
-        ],
-        data.get("devices", []),
-    )
-    _dump(
-        f"{stem}_connectivity.csv",
-        [
-            "host", "target", "resolved_ip", "status", "sent", "received",
-            "packet_loss_pct", "min_ms", "avg_ms", "max_ms", "error", "checked_at",
-        ],
-        data.get("connectivity", []),
-    )
-    _dump(
-        f"{stem}_ports.csv",
-        ["host", "target", "port", "service", "status", "banner", "detail"],
-        data.get("ports", []),
-    )
+    _dump(f"{stem}_devices.csv", DEVICE_FIELDS, data.get("devices", []))
+    _dump(f"{stem}_connectivity.csv", CONNECTIVITY_FIELDS, data.get("connectivity", []))
+    _dump(f"{stem}_ports.csv", PORT_FIELDS, data.get("ports", []))
     _dump(
         f"{stem}_findings.csv",
-        ["target", "severity", "title", "detail", "suggestions"],
+        FINDING_FIELDS,
         [
             {**row, "suggestions": " | ".join(row.get("suggestions", []))}
             for row in data.get("findings", [])
@@ -281,7 +276,7 @@ def generate_report(
     diag_fn: Optional[Callable] = None,
     net_info: Optional[NetInfo] = None,
 ) -> Dict[str, str]:
-    """Generate JSON + CSV + HTML reports. Returns ``{kind: path}``.
+    """Generate JSON + CSV + HTML (+ XLSX) reports. Returns ``{kind: path}``.
 
     ``diag_fn`` is an injectable diagnostic function used by tests; by
     default each device goes through :func:`_diag_target`. ``net_info``
@@ -302,10 +297,21 @@ def generate_report(
     paths: Dict[str, str] = {}
     json_path = os.path.join(out_dir, f"{stem}.json")
     html_path = os.path.join(out_dir, f"{stem}.html")
+    xlsx_path = os.path.join(out_dir, f"{stem}.xlsx")
     write_json(data, json_path)
     write_html(data, html_path)
     paths["json"] = json_path
     paths["html"] = html_path
+    try:
+        from .xlsx import write_xlsx
+
+        write_xlsx(data, xlsx_path)
+        paths["xlsx"] = xlsx_path
+    except ImportError:
+        logger.warning(
+            "openpyxl is not installed - skipping the Excel (.xlsx) report. "
+            "Install it with: pip install openpyxl"
+        )
     csv_paths = write_csv(data, out_dir, stem)
     paths["csv_dir"] = out_dir
     paths["csv"] = csv_paths

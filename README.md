@@ -27,11 +27,11 @@ Technicians**, **IT Support** and **SOC / Infrastructure** teams:
   (status, latency, packet loss, uptime).
 * Run a **rule-based troubleshooting assistant** that explains what is
   wrong and what to do next.
-* Export everything to **JSON / CSV / HTML** reports you can attach to a
-  ticket or present to a team.
+* Export everything to **JSON / CSV / HTML / Excel (XLSX)** reports you can
+  attach to a ticket or present to a team.
 
-Everything runs **locally**, uses **only the Python standard library**,
-and requires **no paid services or API keys**.
+Everything runs **locally**, uses **no paid services or API keys**, and needs
+just one lightweight dependency (`openpyxl`, for the Excel report).
 
 ## Problem Statement
 
@@ -59,7 +59,7 @@ TCP/IP fundamentals, not to replace enterprise monitoring platforms.
 | 6 | Troubleshooting engine | Rule-based diagnosis with actionable suggestions |
 | 7 | Topology / device view | Simple logical view of your network |
 | 8 | Logging | Timestamped activity log with device / operation / result / error |
-| 9 | Report generation | JSON, CSV and styled HTML exports |
+| 9 | Report generation | JSON, CSV, styled HTML and native Excel (XLSX) exports |
 | 10 | Configuration | `netwatch.json` + `.env` + environment variables, no secrets |
 | 11 | Dashboard | Totals, online/offline/warning counts, average latency, recent failures |
 | 12 | Error handling | Graceful degradation on every platform/network failure |
@@ -117,7 +117,7 @@ browser (see **Example Output** below).
 ```
 ui/ ─────────── console menu, dashboard, topology
 main.py ─────── CLI entry point
-reports/ ────── JSON / CSV / HTML exporters
+reports/ ────── JSON / CSV / HTML / XLSX exporters
 troubleshooting/  rule engine + diagnostics orchestrator
 monitoring/ ── device store + periodic monitoring engine
 network/ ───── validators, DNS, ping, ports, interface info
@@ -130,9 +130,11 @@ config/ core/ models/ utils/   infrastructure + shared types
 
 ## Technologies Used
 
-* **Python 3.8+** (tested on 3.14) — standard library only at runtime
+* **Python 3.8+** (tested on 3.14) — standard library at its core
   (`socket`, `ipaddress`, `subprocess`, `threading`, `concurrent.futures`,
-  `logging`, `csv`, `json`, `platform`, `argparse`).
+  `logging`, `csv`, `json`, `platform`, `argparse`) plus one small runtime
+  dependency, [`openpyxl`](https://pypi.org/project/openpyxl/), used only for
+  the Excel (`.xlsx`) report export.
 * Concepts demonstrated: **TCP/IP**, **IPv4**, **subnetting**, **DNS /
   reverse DNS**, **ICMP**, **TCP ports**, **latency**, **packet loss**,
   **network monitoring**, **troubleshooting**, **logging**, **thread
@@ -218,7 +220,7 @@ python -m netwatch --remove-device "Core Switch"
 # Run N monitoring cycles, then exit (great for CI/demo)
 python -m netwatch --monitor-cycles 2
 
-# Generate reports (JSON + CSV + HTML) with live checks
+# Generate reports (JSON + CSV + HTML + XLSX) with live checks
 python -m netwatch --report
 
 # Generate reports from stored metrics only (offline)
@@ -290,7 +292,7 @@ python -m pytest tests -v
 * device store CRUD, validation and persistence
 * monitoring metrics, status transitions and engine cycles (mocked ping)
 * troubleshooting rules (all decision branches)
-* report generation (JSON/CSV/HTML) and HTML escaping
+* report generation (JSON/CSV/HTML/XLSX) and HTML escaping
 * configuration precedence (defaults / JSON / .env / environment)
 
 No real network is required for the test suite — networking is mocked.
@@ -323,6 +325,7 @@ Files written per run:
 ```
 reports/netwatch_report_<timestamp>.json
 reports/netwatch_report_<timestamp>.html
+reports/netwatch_report_<timestamp>.xlsx
 reports/netwatch_report_<timestamp>_{devices,connectivity,ports,findings}.csv
 ```
 
@@ -346,10 +349,10 @@ NetWatch/
 │   ├── network/           (validators, DNS, ping, ports, info)
 │   ├── monitoring/        (device store, engine, dashboard stats)
 │   ├── troubleshooting/   (rule engine + assistant)
-│   ├── reports/           (JSON/CSV/HTML generation)
+│   ├── reports/           (JSON/CSV/HTML/XLSX generation)
 │   ├── ui/                (console menu, dashboard, topology)
 │   └── utils/             (safe JSON I/O, formatting)
-├── tests/                 (78 unit tests, offline)
+├── tests/                 (85 unit tests, offline)
 │   ├── test_network.py
 │   ├── test_monitoring.py
 │   ├── test_troubleshooting.py
