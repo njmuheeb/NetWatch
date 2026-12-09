@@ -4,11 +4,15 @@
 
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB)](pyproject.toml)
 [![MIT License](https://img.shields.io/badge/License-MIT-2f855a)](LICENSE)
+[![Tests on main](https://github.com/njmuheeb/NetWatch/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/njmuheeb/NetWatch/actions/workflows/tests.yml?query=branch%3Amain)
 
 When a service stops responding, one ping cannot tell you whether the local
 configuration, name resolution, network path, or TCP listener is at fault.
 NetWatch gives a technician a consistent way to collect that evidence, track
 changes on a known device list, and hand off a point-in-time report.
+
+**Version 1.0.0** | [GitHub Releases](https://github.com/njmuheeb/NetWatch/releases) |
+[Changelog](CHANGELOG.md)
 
 [Demo gallery](#screenshots--demo) | [Quick start](#quick-start) |
 [Architecture](#architecture) | [Verification](#testing-and-verification)
@@ -28,7 +32,7 @@ changes on a known device list, and hand off a point-in-time report.
 | Connectivity test | Name resolution as applicable, ICMP replies, packet loss, and min/avg/max round-trip time |
 | TCP service check | Open, refused, or timed-out TCP connections on one explicit host, using common or custom ports |
 | Troubleshooting assistant | Severity-ranked findings and next steps based on DNS, ICMP, latency, loss, and conditional TCP/80 and TCP/443 checks |
-| Device monitoring | Manually configured devices, periodic ICMP checks, status and latency, and uptime as the share of successful checks |
+| Device monitoring | Manually configured targets, periodic ICMP measurements, explicit probe errors, and success ratios based only on measured checks |
 | Console views | Dashboard, logical device topology, activity history, and configuration summary |
 | Reporting | Self-contained HTML, JSON, four CSV tables, and an Excel workbook written with `openpyxl` |
 
@@ -68,7 +72,7 @@ network identifiers were removed from the public copies. See the
 <details>
 <summary>Test results and VS Code project structure</summary>
 
-![Pytest summary: 237 passed on Windows with Python 3.14.11](docs/screenshots/09-test-results.png)
+![Pytest summary: 348 passed on Windows with Python 3.14.11](docs/screenshots/09-test-results.png)
 
 ![NetWatch packages and test files in the VS Code Explorer](docs/screenshots/10-project-structure.png)
 
@@ -128,7 +132,9 @@ same entry point. Use `--help` for the full list of supported arguments.
 | `python -m netwatch --report --no-live` | Export stored device metrics without live device diagnostics. |
 
 Explicit `--port` values replace the normal defaults. Invalid explicit ports
-are rejected instead of falling back to broader checks.
+are rejected instead of falling back to broader checks. Provide one action per
+invocation; `--no-live` modifies only `--report`. Literal IPv4 addresses must be
+in standard dotted-decimal form. Invalid numeric input is rejected before DNS.
 
 ## Troubleshooting Workflow
 
@@ -157,7 +163,17 @@ python -m netwatch --monitor-cycles 2
 
 The menu equivalents are Device Management (`6`) and Start Monitoring (`7`).
 The default monitoring interval is 30 seconds. Use Dashboard (`1`) to review
-statuses, loss, and recent activity. Uptime is a ratio of successful checks.
+statuses, loss, and recent activity. Use `--config PATH` for JSON settings and
+see [configuration sources](docs/architecture.md#netwatchconfig) for profile
+and runtime path precedence.
+
+**Uptime** is the percentage of measured checks that received at least one
+reply. A completed check with no replies counts as `OFFLINE`; it does not
+prove the device itself is down. A local execution failure such as a missing
+`ping` or permission denial is `PROBE_ERROR`. It is logged but does not count
+as downtime, change the last measured packet loss, or enter the uptime ratio.
+Uptime and loss are shown as unavailable where no measurement exists. Existing
+historical checks are not reclassified.
 
 ## Report Generation
 
@@ -165,6 +181,8 @@ Run `python -m netwatch --report` or choose Generate Report (`A`) in the menu.
 The default destination is `reports/`; open the HTML file locally. The live
 mode adds one troubleshooting pass per enabled device to the snapshot. With
 `--no-live`, no device probes run, but the report still includes local inventory.
+Reports show probe-error context separately from measured availability. In
+particular, a missing result is not exported as a measured 0% loss or 100% uptime.
 
 | Format | Use |
 | --- | --- |
@@ -200,7 +218,7 @@ and configuration precedence.
 
 ## Testing and Verification
 
-**Verified on Windows with Python 3.14.11: 237 tests passed.**
+**Verified on Windows with Python 3.14.11: 348 tests passed.**
 
 ```bash
 python -m pip install -e ".[dev]"
@@ -210,7 +228,7 @@ python -m pytest
 The tests exercise Windows and Linux parser fixtures, CLI input, device
 persistence, monitoring, and report safety without requiring a public target
 or real host inventory. The [test workflow](.github/workflows/tests.yml) runs
-dependency, compilation, and test checks on Windows and Linux.
+dependency, compilation, CLI, and test checks on Windows and Linux.
 
 ## Security and Privacy
 
@@ -218,7 +236,8 @@ NetWatch accepts one explicit target or a manually managed device list. Target
 validation is not authorization. Use it only against systems you own or have
 permission to test. Reports, device state, and logs can contain private
 infrastructure data even when no live checks run. See the
-[security guide](docs/security.md) before sharing any output.
+[security guide](docs/security.md) before sharing any output and the
+[disclosure policy](SECURITY.md) for security reports.
 
 ## Limitations
 
@@ -229,7 +248,8 @@ infrastructure data even when no live checks run. See the
 - Reports are snapshots, not a historical metrics database. NetWatch does not
   implement SNMP, scheduled service mode, or alert delivery.
 - OS commands and their output matter. Localized Windows `ping` or `ipconfig`
-  output may not parse as expected.
+  output may not parse as expected. Uninterpretable ping output is not a
+  measured availability result.
 
 ## Future Enhancements
 

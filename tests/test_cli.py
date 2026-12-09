@@ -106,9 +106,37 @@ def test_empty_configured_ports_do_not_use_api_defaults(cli_env, capsys):
 
 
 @pytest.mark.parametrize("option", ["--check", "--ports", "--troubleshoot"])
-def test_explicit_empty_cli_target_is_not_interactive(cli_env, capsys, option):
-    assert cli.main([option, ""]) == 2
+@pytest.mark.parametrize("target", ["", "192.0.2.01", "router.test..", "router.test|invalid"])
+def test_invalid_cli_target_fails_before_startup(cli_env, capsys, option, target):
+    assert cli.main([option, target]) == 2
     assert "Invalid target" in capsys.readouterr().err
+    cli_env.load.assert_not_called()
+    cli_env.read.assert_not_called()
+    cli_env.resolve.assert_not_called()
+    cli_env.probe.assert_not_called()
+
+
+def test_invalid_cli_add_device_target_fails_before_startup(cli_env, capsys):
+    assert cli.main(["--add-device", "Fixture", "192.0.2", "PC"]) == 2
+    assert "Invalid target" in capsys.readouterr().err
+    cli_env.load.assert_not_called()
+    cli_env.store.add.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [
+    ["--check", "router.test", "--ports", "router.test"],
+    ["--info", "--monitor-cycles", "2"],
+])
+def test_top_level_cli_actions_are_mutually_exclusive(cli_env, args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2
+    cli_env.load.assert_not_called()
+
+
+def test_no_live_without_report_fails_before_startup(cli_env, capsys):
+    assert cli.main(["--no-live"]) == 2
+    assert "--no-live requires --report" in capsys.readouterr().err
     cli_env.load.assert_not_called()
     cli_env.read.assert_not_called()
 

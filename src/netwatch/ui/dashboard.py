@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
-from typing import List
-
 from ..core.activity import get_recent_events
-from ..models.results import STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN, STATE_WARNING
+from ..models.results import STATE_PROBE_ERROR
 from ..monitoring.store import DeviceStore
 from ..monitoring.summary import compute_summary
-from .console import colored_status, hline, style
+from .console import colored_status, format_latency_ms, format_percent, format_probe_error, hline, style
 from .console import _CYAN, _GREEN, _RED, _YELLOW  # noqa: PLC2701 (shared ANSI palette)
-
-_STATUS_LABEL = {
-    STATE_ONLINE: "Online",
-    STATE_OFFLINE: "Offline",
-    STATE_WARNING: "Warning",
-    STATE_UNKNOWN: "Unknown",
-}
 
 
 def _card(value, label, color=None):
@@ -40,8 +31,10 @@ def print_dashboard(store: DeviceStore, activity_path: str = "") -> None:
     print()
     print(
         _card(summary["warning"], "Warning", _YELLOW),
-        _card(_avg_latency(summary["avg_latency_ms"]), "Average latency", _CYAN),
+        _card(format_latency_ms(summary["avg_latency_ms"]), "Average latency", _CYAN),
     )
+    if summary[STATE_PROBE_ERROR]:
+        print(_card(summary[STATE_PROBE_ERROR], "Probe errors", _YELLOW))
     print()
     print(style("  Device state", bold=True))
     print(style("  " + hline("-", 40), dim=True))
@@ -49,11 +42,16 @@ def print_dashboard(store: DeviceStore, activity_path: str = "") -> None:
     if not enabled:
         print(style("  No devices configured yet. Add devices to start monitoring.", _YELLOW))
     for device in enabled:
-        icon = colored_status(str(device.last_status).upper())
-        latency = f"{device.last_latency_ms:.1f} ms" if device.last_latency_ms is not None else "-"
-        loss = f"{device.last_packet_loss_pct:.1f}%" if device.last_packet_loss_pct is not None else "-"
+        probe_error = device.last_status == STATE_PROBE_ERROR
+        icon = colored_status(device.last_status)
+        latency = format_latency_ms(device.last_latency_ms)
+        loss = format_percent(device.last_packet_loss_pct)
         name = style(device.name, bold=True)
-        print(f"  {icon}  {name:<20} {device.ip:<16} {device.device_type:<12} {latency:>9}  loss {loss}")
+        measured = "last measured latency: " if probe_error else ""
+        print(f"  {icon}  {name:<20} {device.ip:<16} {device.device_type:<12} {measured}{latency:>9}  loss {loss}")
+        if probe_error or device.last_probe_error or device.last_probe_error_at:
+            detail = format_probe_error(device.last_probe_error, device.last_probe_error_at)
+            print(style(f"      Last probe error: {detail}", _YELLOW))
     print()
     print(style("  Recent failures", bold=True))
     failures = summary["recent_failures"]
@@ -65,7 +63,7 @@ def print_dashboard(store: DeviceStore, activity_path: str = "") -> None:
                 f"(consecutive: {device.consecutive_failures})"
             )
     else:
-        print(style("  None - all recently probed devices are healthy.", _GREEN))
+        print(style("  No measured non-replies recorded.", dim=True))
     print()
     if activity_path:
         events = get_recent_events(activity_path, limit=6)
@@ -78,9 +76,3 @@ def print_dashboard(store: DeviceStore, activity_path: str = "") -> None:
                     f"{event.get('operation',''):<12} {colored_status(str(event.get('result','')).upper())}"
                 )
     print(width)
-
-
-def _avg_latency(value) -> str:
-    if value is None:
-        return "-"
-    return f"{value:.1f} ms"

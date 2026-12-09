@@ -22,18 +22,20 @@ import logging
 import math
 import os
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
 from typing import Any, List, Optional
 
 from ..models.device import DEVICE_TYPES, Device
-from ..models.results import STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN, STATE_WARNING
+from ..models.results import STATE_OFFLINE, STATE_ONLINE, STATE_PROBE_ERROR, STATE_UNKNOWN, STATE_WARNING
 from ..network.validators import classify_target
 from ..utils.json_io import atomic_write_json
 
 logger = logging.getLogger("netwatch.monitoring.store")
 
 MAX_DESCRIPTION = 300
-_DEVICE_STATES = (STATE_UNKNOWN, STATE_ONLINE, STATE_OFFLINE, STATE_WARNING)
+_DEVICE_STATES = (STATE_UNKNOWN, STATE_ONLINE, STATE_OFFLINE, STATE_WARNING, STATE_PROBE_ERROR)
 
 
 class DeviceStoreError(ValueError):
@@ -64,12 +66,12 @@ def _device_from_record(record: Any) -> Device:
         if type(value) is not int or value < 0:
             raise DeviceStoreError(f"device metric {key} must be a nonnegative integer")
     for key in ("last_latency_ms", "avg_latency_ms", "last_packet_loss_pct", "uptime_pct"):
-        value = metrics.get(key, 100.0 if key == "uptime_pct" else None)
-        if value is None and key != "uptime_pct":
+        value = metrics.get(key)
+        if value is None:
             continue
         if not _is_measurement(value) or (key.endswith("_pct") and value > 100):
             raise DeviceStoreError(f"invalid device metric {key}")
-    for key in ("last_success", "last_failure", "last_check"):
+    for key in ("last_success", "last_failure", "last_check", "last_probe_error", "last_probe_error_at"):
         value = metrics.get(key)
         if value is not None and not isinstance(value, str):
             raise DeviceStoreError(f"device metric {key} must be text or null")
@@ -86,6 +88,37 @@ def _device_from_record(record: Any) -> Device:
         ):
             raise DeviceStoreError("invalid device history record")
     return Device.from_dict(record)
+
+
+def _read_store(path: str) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise  # A dangling link is not a missing inventory.
+        return None
+
+
+def _revision(contents: Optional[bytes]) -> Optional[bytes]:
+    return sha256(contents).digest() if contents is not None else None
+
+
+@contextmanager
+def _writer_lock(path: str):
+    # Keep the sidecar in place so every process locks the same file. Closing
+    # the handle releases the OS lock, including when a write raises.
+    with open(path + ".lock", "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 class DeviceStore:
@@ -107,14 +140,14 @@ class DeviceStore:
         with self._lock:
             self._devices = []
             self._write_blocked = True
+            self._revision: Optional[bytes] = None
             try:
-                with open(self.path, "r", encoding="utf-8") as handle:
-                    raw = json.load(handle)
-            except FileNotFoundError:
-                if not os.path.lexists(self.path):
+                contents = _read_store(self.path)
+                if contents is None:
                     self._write_blocked = False
                     return
-                raw = None  # An existing entry, such as a dangling link, is not a missing store.
+                self._revision = _revision(contents)
+                raw = json.loads(contents.decode("utf-8"))
             except (OSError, ValueError, RecursionError):
                 raw = None
             if not isinstance(raw, list):
@@ -139,11 +172,17 @@ class DeviceStore:
         if self._write_blocked:
             raise DeviceStoreError("Device store is read-only until repaired and reloaded")
         try:
-            if atomic_write_json(self.path, [device.to_dict() for device in devices]):
-                return
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            with _writer_lock(self.path):
+                if _revision(_read_store(self.path)) != self._revision:
+                    raise DeviceStoreError("Device store changed on disk; reload it before saving")
+                if not atomic_write_json(self.path, [device.to_dict() for device in devices]):
+                    raise DeviceStoreError("Could not write device store")
+                self._revision = _revision(_read_store(self.path))
+        except DeviceStoreError:
+            raise
         except (OSError, TypeError, ValueError) as exc:
-            raise DeviceStoreError("Could not write device store") from exc
-        raise DeviceStoreError("Could not write device store")
+            raise DeviceStoreError("Could not write device store; check permissions or another writer") from exc
 
     def save(self) -> bool:
         """Persist atomically. Return True on success or raise DeviceStoreError."""
@@ -183,15 +222,7 @@ class DeviceStore:
         if len(name) > 64:
             raise DeviceStoreError("device name must be 64 characters or fewer")
         target = device.ip.strip() if isinstance(device.ip, str) else ""
-        target_kind = classify_target(target)
-        labels = target.rstrip(".").split(".")
-        if target_kind == "invalid" or (
-            target_kind == "hostname" and (
-                target.endswith("..")
-                or any(char.isspace() for char in target)
-                or (len(labels) == 4 and all(label.isdecimal() for label in labels))
-            )
-        ):
+        if classify_target(target) == "invalid":
             raise DeviceStoreError(
                 f"invalid target {device.ip!r}: must be a valid IPv4 address or hostname"
             )

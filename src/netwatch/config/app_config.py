@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import re
 from typing import Any, Dict, Optional
@@ -36,6 +37,20 @@ _SECTION_KEYS = {
     "TCP_TIMEOUT": ("network", "tcp_timeout_sec"),
     "MONITOR_INTERVAL": ("monitoring", "interval_sec"),
     "LATENCY_WARN_MS": ("monitoring", "latency_warn_ms"),
+}
+_POSITIVE_COUNTS = (
+    ("network", "ping_count"),
+    ("network", "ping_timeout_ms"),
+    ("monitoring", "interval_sec"),
+    ("monitoring", "ping_count"),
+    ("monitoring", "max_workers"),
+)
+_NUMERIC_LIMITS = {
+    ("network", "tcp_timeout_sec"): (0, None),
+    ("monitoring", "latency_warn_ms"): (0, None),
+    ("monitoring", "packet_loss_warn_pct"): (0, 100),
+    ("troubleshooting", "high_latency_ms"): (0, None),
+    ("troubleshooting", "critical_latency_ms"): (0, None),
 }
 
 logger = logging.getLogger("netwatch.config")
@@ -98,23 +113,6 @@ def _find_root_dir() -> str:
     return os.getcwd()
 
 
-def _coerce(value: str, current: Any) -> Any:
-    """Coerce a string from .env/ENV into the right primitive type."""
-    if isinstance(current, bool):
-        return str(value).strip().lower() in ("1", "true", "yes", "on")
-    if isinstance(current, int):
-        try:
-            return int(str(value).strip())
-        except ValueError:
-            return current
-    if isinstance(current, float):
-        try:
-            return float(str(value).strip())
-        except ValueError:
-            return current
-    return value
-
-
 class AppConfig:
     """Application configuration with optional isolated inputs.
 
@@ -160,10 +158,32 @@ class AppConfig:
             for source, source_key in ((dotenv, key), (dotenv, prefixed), (process_env, prefixed)):
                 value = source.get(source_key)
                 if value is not None:
-                    raw[section][field] = _coerce(value, raw[section][field])
+                    parser = float if (section, field) in _NUMERIC_LIMITS else type(DEFAULT_CONFIG[section][field])
+                    try:
+                        raw[section][field] = parser(value)
+                    except (TypeError, ValueError):
+                        logger.warning("Ignoring invalid %s setting", source_key)
 
         self._data = raw
+        self._validate_settings()
         self.resolve_paths()
+
+    def _validate_settings(self) -> None:
+        for section, field in _POSITIVE_COUNTS:
+            value = self.get(section, field)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{section}.{field} must be a positive integer")
+        for (section, field), (lower, upper) in _NUMERIC_LIMITS.items():
+            value = self.get(section, field)
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                valid = False
+            if field == "tcp_timeout_sec" and (not valid or value <= 0):
+                raise ValueError("network.tcp_timeout_sec must be a positive finite number")
+            if not valid or value < lower or (upper is not None and value > upper):
+                bound = f"between {lower} and {upper}" if upper is not None else f"at least {lower}"
+                raise ValueError(f"{section}.{field} must be a finite number {bound}")
 
     # -- convenience accessors -------------------------------------------------
     def section(self, name: str) -> Dict[str, Any]:
@@ -202,7 +222,9 @@ class AppConfig:
         """Make path configuration entries absolute and create the folders."""
         self._devices_filename()
         for key in ("data_dir", "log_dir", "report_dir"):
-            value = str(self.get("paths", key, default=key))
+            value = self.get("paths", key)
+            if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                raise ValueError(f"paths.{key} must be a non-empty directory path")
             self._data["paths"][key] = self._resolve(value)
         for key in ("data_dir", "log_dir", "report_dir"):
             path = self._data["paths"][key]
@@ -233,7 +255,8 @@ class AppConfig:
 
     @property
     def log_level(self) -> int:
-        return getattr(logging, str(self.get("app", "log_level", default="INFO")).upper(), logging.INFO)
+        level = getattr(logging, str(self.get("app", "log_level", default="INFO")).upper(), None)
+        return level if isinstance(level, int) else logging.INFO
 
 
 def load_config(config_file: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> AppConfig:

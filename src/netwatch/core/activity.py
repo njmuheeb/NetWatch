@@ -13,8 +13,9 @@ import csv
 import logging
 import os
 import threading
+from collections import deque
 from logging.handlers import RotatingFileHandler
-from typing import Iterable, List, Optional
+from typing import List, Optional
 
 from ..config.app_config import AppConfig
 
@@ -105,16 +106,15 @@ class ActivityLog:
 
     def read(self, limit: int = 50) -> List[dict]:
         """Return the most recent ``limit`` activity rows (newest first)."""
-        if not self.path or not os.path.isfile(self.path):
+        if limit <= 0 or not self.path or not os.path.isfile(self.path):
             return []
-        rows: List[dict] = []
         try:
-            with open(self.path, "r", encoding="utf-8") as handle:
+            with open(self.path, "r", newline="", encoding="utf-8", errors="replace") as handle:
                 reader = csv.DictReader(handle)
-                rows = [dict(row) for row in reader if any((row.get(k) for k in _ACTIVITY_FIELDS))]
+                rows = deque((row for row in reader if any(row.get(k) for k in _ACTIVITY_FIELDS)), maxlen=limit)
         except (OSError, csv.Error):
             return []
-        return list(reversed(rows))[:limit]
+        return list(reversed(rows))
 
 
 def _now_iso() -> str:

@@ -10,6 +10,7 @@ STATE_UNKNOWN = "unknown"
 STATE_ONLINE = "online"
 STATE_OFFLINE = "offline"
 STATE_WARNING = "warning"
+STATE_PROBE_ERROR = "probe_error"
 
 # Connectivity statuses used for ping / port results.
 RESULT_ONLINE = "ONLINE"
@@ -30,7 +31,7 @@ class PingResult:
     target: str
     sent: int = 0
     received: int = 0
-    packet_loss_pct: float = 0.0
+    packet_loss_pct: Optional[float] = None
     min_ms: Optional[float] = None
     avg_ms: Optional[float] = None
     max_ms: Optional[float] = None
@@ -45,6 +46,8 @@ class PingResult:
 
     @property
     def packet_loss_pct_display(self) -> str:
+        if self.packet_loss_pct is None:
+            return "N/A"
         return f"{self.packet_loss_pct:.1f}%"
 
 

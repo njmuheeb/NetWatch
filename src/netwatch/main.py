@@ -35,14 +35,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config", metavar="PATH", default=None, help="path to a netwatch.json config file"
     )
-    parser.add_argument("--info", action="store_true", help="show local network information and exit")
-    parser.add_argument(
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--info", action="store_true", help="show local network information and exit")
+    actions.add_argument(
         "--check",
         "--ping",
         metavar="TARGET",
         help="run a connectivity test against one IPv4/hostname and exit",
     )
-    parser.add_argument(
+    actions.add_argument(
         "--ports",
         metavar="TARGET",
         help="check common TCP ports on one IPv4/hostname and exit",
@@ -54,12 +55,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="custom_ports",
         help="replace default ports with these TCP ports (repeatable; spaces or commas accepted)",
     )
-    parser.add_argument(
+    actions.add_argument(
         "--troubleshoot",
         metavar="TARGET",
         help="run the troubleshooting assistant on one target and exit",
     )
-    parser.add_argument(
+    actions.add_argument(
         "--report",
         action="store_true",
         help="generate HTML, JSON, CSV, and XLSX reports for configured devices",
@@ -69,20 +70,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --report: use stored metrics instead of running live checks",
     )
-    parser.add_argument(
+    actions.add_argument(
         "--monitor-cycles",
         metavar="N",
         type=int,
         help="run N monitoring cycles over the configured devices, then exit",
     )
-    parser.add_argument(
+    actions.add_argument(
         "--add-device",
         nargs=3,
         metavar=("NAME", "TARGET", "TYPE"),
         help='add an authorized device (e.g. --add-device "Local Computer" 127.0.0.1 PC)',
     )
-    parser.add_argument("--list-devices", action="store_true", help="list configured devices and exit")
-    parser.add_argument("--remove-device", metavar="NAME", help="remove a device by name")
+    actions.add_argument("--list-devices", action="store_true", help="list configured devices and exit")
+    actions.add_argument("--remove-device", metavar="NAME", help="remove a device by name")
     parser.add_argument(
         "--no-color", action="store_true", help="disable ANSI colors in terminal output"
     )
@@ -97,6 +98,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.monitor_cycles is not None and args.monitor_cycles < 1:
         print("--monitor-cycles must be a positive integer.", file=sys.stderr)
         return 2
+    if args.no_live and not args.report:
+        print("--no-live requires --report.", file=sys.stderr)
+        return 2
     custom_ports = None
     if args.custom_ports is not None:
         if args.ports is None:
@@ -107,7 +111,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError as exc:
             print(f"Invalid custom port list: {exc}", file=sys.stderr)
             return 2
-    for target in (args.check, args.ports, args.troubleshoot):
+    added_target = args.add_device[1] if args.add_device else None
+    for target in (args.check, args.ports, args.troubleshoot, added_target):
         if target is not None:
             valid, reason = validate_target(target)
             if not valid:
@@ -150,10 +155,6 @@ def _run(args: argparse.Namespace, custom_ports: Optional[List[int]]) -> int:
         name, target, device_type = args.add_device
         from .models.device import DEVICE_TYPES, Device
 
-        valid, reason = validate_target(target)
-        if not valid:
-            print(f"Invalid target: {reason}")
-            return 2
         if device_type not in DEVICE_TYPES:
             print(f"Unknown device type '{device_type}'. Choose from: {', '.join(DEVICE_TYPES)}")
             return 2

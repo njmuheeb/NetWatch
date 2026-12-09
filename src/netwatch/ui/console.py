@@ -36,12 +36,6 @@ _enable_windows_ansi()
 _COLORS = True
 
 
-def set_colors(enabled: bool) -> None:
-    """Enable or disable ANSI colours for the current process."""
-    global _COLORS
-    _COLORS = enabled
-
-
 # ANSI codes.
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -60,6 +54,7 @@ _STATUS_COLORS = {
     "OFFLINE": _RED,
     "CLOSED": _RED,
     "ERROR": _RED,
+    "PROBE_ERROR": _YELLOW,
     "FAIL": _RED,
     "WARNING": _YELLOW,
     "TIMEOUT": _YELLOW,
@@ -74,6 +69,7 @@ _STATUS_ICONS = {
     "OFFLINE": "\u25cf",
     "CLOSED": "\u25cf",
     "ERROR": "\u26a0",
+    "PROBE_ERROR": "\u26a0",
     "WARNING": "\u26a0",
     "TIMEOUT": "\u26a0",
     "UNKNOWN": "\u25cb",
@@ -87,6 +83,7 @@ _ASCII_ICONS = {
     "OFFLINE": "XX",
     "CLOSED": "XX",
     "ERROR": "!!",
+    "PROBE_ERROR": "!!",
     "WARNING": "!!",
     "TIMEOUT": "!!",
     "UNKNOWN": "??",
@@ -146,6 +143,21 @@ def colored_status(status: str) -> str:
     icon = _icon_for(key)
     color = _STATUS_COLORS.get(key, _WHITE)
     return style(f"{icon} {key}", color, bold=(key in ("ONLINE", "OFFLINE", "CRITICAL")))
+
+
+def format_percent(value: Optional[float]) -> str:
+    return "N/A" if value is None else f"{value:.1f}%"
+
+
+def format_latency_ms(value: Optional[float]) -> str:
+    return "N/A" if value is None else f"{value:.1f} ms"
+
+
+def format_probe_error(message: Optional[str], timestamp: Optional[str] = None) -> str:
+    detail = "".join(char if char.isprintable() else " " for char in (message or "")).strip()
+    detail = detail or "No details available."
+    when = "".join(char for char in (timestamp or "") if char.isprintable())
+    return f"{when}: {detail}" if when else detail
 
 
 def status_symbol(status: str) -> str:

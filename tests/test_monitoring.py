@@ -5,13 +5,27 @@ replaced with fast fakes so the tests never touch a real network.
 """
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from netwatch.models.device import Device
-from netwatch.models.results import STATE_OFFLINE, STATE_ONLINE, STATE_WARNING, PingResult
+import netwatch.monitoring.engine as engine
+from netwatch.core.activity import ActivityLog
+from netwatch.models import (
+    RESULT_ERROR,
+    RESULT_OFFLINE,
+    RESULT_ONLINE,
+    STATE_OFFLINE,
+    STATE_ONLINE,
+    STATE_PROBE_ERROR,
+    STATE_UNKNOWN,
+    STATE_WARNING,
+    Device,
+    PingResult,
+)
 from netwatch.monitoring.engine import MonitorEngine, apply_ping_result, probe_device
 from netwatch.monitoring.store import DeviceStore, DeviceStoreError
+from netwatch.monitoring.summary import compute_summary, counts_by_state
 
 
 def _make_device(name="Router1", ip="192.168.1.1", device_type="Router"):
@@ -22,11 +36,21 @@ def _online_ping(avg=10.0, loss=0.0):
     return PingResult(
         target="any", sent=3, received=3, packet_loss_pct=loss,
         min_ms=5.0, avg_ms=avg, max_ms=15.0, latencies_ms=[5.0, 10.0, 15.0],
-        status="ONLINE",
+        status=RESULT_ONLINE,
     )
 
 
 class TestDeviceMetrics:
+    def test_no_samples_have_no_uptime_or_loss(self):
+        device = _make_device()
+        raw_error = PingResult(target=device.ip, status=RESULT_ERROR)
+        assert device.uptime_pct is None
+        assert device.last_packet_loss_pct is None
+        assert device.avg_latency_ms is None
+        assert raw_error.packet_loss_pct is None
+        assert raw_error.packet_loss_pct_display == "N/A"
+        assert _online_ping().packet_loss_pct_display == "0.0%"
+
     def test_uptime_percentage(self):
         device = _make_device()
         device.record_probe(ok=True, avg_latency_ms=10.0, packet_loss_pct=0.0, timestamp="t1")
@@ -83,11 +107,71 @@ class TestDeviceStore:
         path = tmp_path / "devices.json"
         store = DeviceStore(str(path))
         store.add(_make_device())
-        store.add(Device(name="Switch1", ip="192.168.1.2", device_type="Switch"))
+        switch = store.add(Device(name="Switch1", ip="Switch.42.example.", device_type="Switch"))
 
         reloaded = DeviceStore.load(str(path))
         assert reloaded.count() == 2
         assert {d.name for d in reloaded.all()} == {"Router1", "Switch1"}
+        assert reloaded.get(switch.id).ip == "Switch.42.example."
+
+    @pytest.mark.parametrize("saved_uptime", [83.333333, None], ids=["numeric-uptime", "missing-uptime"])
+    def test_legacy_records_preserve_measured_history(self, tmp_path, saved_uptime):
+        path = tmp_path / "d.json"
+        metrics = {
+            "total_checks": 6,
+            "success_checks": 5,
+            "failed_checks": 1,
+            "consecutive_failures": 1,
+            "last_latency_ms": None,
+            "avg_latency_ms": 2.0,
+            "last_packet_loss_pct": 100.0,
+            "last_success": "t4",
+            "last_failure": "t5",
+            "last_check": "t5",
+            "last_status": STATE_OFFLINE,
+            "history_size": 5,
+            "history": [
+                *[{"timestamp": f"t{i}", "latency_ms": float(i), "ok": True} for i in range(5)],
+                {"timestamp": "t5", "latency_ms": None, "ok": False},
+            ],
+        }
+        if saved_uptime is not None:
+            metrics["uptime_pct"] = saved_uptime
+        path.write_text(json.dumps([
+            {"id": "legacy", "name": "Measured", "ip": "192.0.2.1", "metrics": metrics},
+            {"id": "fresh", "name": "Unmeasured", "ip": "192.0.2.2", "metrics": {"uptime_pct": 100.0}},
+        ]), encoding="utf-8")
+
+        store = DeviceStore.load(str(path))
+        assert store.get("fresh").uptime_pct is None
+        assert store.save() is True
+        reloaded = DeviceStore.load(str(path))
+        assert reloaded.get("fresh").uptime_pct is None
+        assert reloaded.get("legacy").to_dict()["metrics"] == {
+            **metrics,
+            "uptime_pct": 83.33 if saved_uptime is None else saved_uptime,
+            "last_probe_error": None,
+            "last_probe_error_at": None,
+        }
+
+    @pytest.mark.parametrize("field, value", [
+        ("last_probe_error", "synthetic probe failure"),
+        ("last_probe_error_at", "2026-12-09T12:00:00"),
+    ])
+    def test_probe_error_fields_are_independently_optional(self, tmp_path, field, value):
+        path = tmp_path / "d.json"
+        metrics = {"last_status": STATE_PROBE_ERROR, "uptime_pct": None, field: value}
+        path.write_text(json.dumps([
+            {"name": "Router1", "ip": "192.0.2.1", "metrics": metrics},
+        ]), encoding="utf-8")
+
+        store = DeviceStore.load(str(path))
+        assert store.save() is True
+        device, = DeviceStore.load(str(path)).all()
+        assert device.last_status == STATE_PROBE_ERROR
+        assert device.last_probe_error == metrics.get("last_probe_error")
+        assert device.last_probe_error_at == metrics.get("last_probe_error_at")
+        assert device.uptime_pct is None
 
     def test_duplicate_name_rejected(self, tmp_path):
         store = DeviceStore(str(tmp_path / "d.json"))
@@ -148,6 +232,33 @@ class TestDeviceStore:
             DeviceStore(str(path)).add(_make_device())
         assert path.read_bytes() == content
 
+    def test_stale_writer_does_not_replace_new_inventory(self, tmp_path):
+        path = str(tmp_path / "d.json")
+        current = DeviceStore(path)
+        first = current.add(_make_device())
+        monitor = DeviceStore(path)
+        new_device = current.add(_make_device(name="Second", ip="192.0.2.42"))
+
+        with pytest.raises(DeviceStoreError, match="changed on disk"):
+            monitor.save()
+        assert {device.id for device in DeviceStore(path).all()} == {first.id, new_device.id}
+
+        monitor.reload()
+        assert monitor.save() is True
+        assert monitor.count() == 2
+
+    def test_write_fails_cleanly_if_another_writer_holds_lock(self, tmp_path):
+        from netwatch.monitoring.store import _writer_lock
+
+        path = str(tmp_path / "d.json")
+        store = DeviceStore(path)
+        device = _make_device()
+        with _writer_lock(path):
+            with pytest.raises(DeviceStoreError, match="another writer"):
+                store.add(device)
+        assert store.count() == 0
+        assert store.add(device) is device
+
     def test_unreadable_store_is_not_treated_as_missing(self, tmp_path):
         path = tmp_path / "d.json"
         path.mkdir()
@@ -183,6 +294,10 @@ class TestDeviceStore:
         {"metrics": {"last_status": "invalid state"}},
         {"metrics": {"avg_latency_ms": "fast"}},
         {"metrics": {"last_latency_ms": float("inf")}},
+        {"metrics": {"uptime_pct": True}},
+        {"metrics": {"uptime_pct": 101}},
+        {"metrics": {"last_probe_error": 123}},
+        {"metrics": {"last_probe_error_at": ["t1"]}},
         {"metrics": {"total_checks": True}},
         {"metrics": {"history": [1]}},
         {"metrics": {"history": [{"timestamp": "t1", "ok": "false"}]}},
@@ -248,7 +363,7 @@ class TestDeviceStore:
 
 
 class TestProbeLogic:
-    def test_apply_ping_result_online(self, tmp_path, monkeypatch):
+    def test_apply_ping_result_online(self):
         device = _make_device()
         apply_ping_result(device, _online_ping(), 150, 20)
         assert device.last_status == STATE_ONLINE
@@ -256,9 +371,6 @@ class TestProbeLogic:
         assert device.uptime_pct == 100.0
 
     def test_probe_device_updates_and_logs(self, tmp_path, monkeypatch):
-        import netwatch.monitoring.engine as engine
-        from netwatch.core.activity import ActivityLog
-
         activity = ActivityLog().open(str(tmp_path / "activity.csv"))
         monkeypatch.setattr(engine, "ping", lambda *a, **k: _online_ping())
         device = _make_device()
@@ -270,13 +382,61 @@ class TestProbeLogic:
         assert rows and rows[0]["operation"] == "ping"
         assert rows[0]["result"] == "ONLINE"
 
-    def test_engine_runs_cycles_with_mocked_ping(self, tmp_path, monkeypatch):
-        import netwatch.monitoring.engine as engine
+    def test_probe_errors_preserve_measured_metrics_and_latest_error(self, tmp_path, monkeypatch):
+        path = tmp_path / "d.json"
+        store = DeviceStore.load(str(path))
+        device = store.add(_make_device())
+        activity = ActivityLog().open(str(tmp_path / "activity.csv"))
+        times = iter([f"2026-12-09T12:00:0{i}" for i in range(1, 6)])
+        monkeypatch.setattr(engine, "_iso_now", lambda: next(times))
 
+        apply_ping_result(device, _online_ping(), activity=activity)
+        no_reply = PingResult(target=device.ip, sent=3, packet_loss_pct=100.0,
+                              status=RESULT_OFFLINE, error="no ICMP reply")
+        apply_ping_result(device, no_reply, activity=activity)
+        assert device.last_status == STATE_OFFLINE
+        assert device.uptime_pct == 50.0
+        assert device.failed_checks == device.consecutive_failures == 1
+        assert device.last_packet_loss_pct == 100.0
+        measured = device.to_dict()["metrics"]
+
+        for detail in ("ping unavailable", "ping safety timeout"):
+            error = PingResult(target=device.ip, status=RESULT_ERROR, error=detail)
+            apply_ping_result(device, error, activity=activity)
+        assert device.to_dict()["metrics"] == {
+            **measured,
+            "last_status": STATE_PROBE_ERROR,
+            "last_probe_error": "ping safety timeout",
+            "last_probe_error_at": "2026-12-09T12:00:04",
+        }
+        assert store.save() is True
+        device, = DeviceStore.load(str(path)).all()
+        assert device.last_check == measured["last_check"]
+        assert device.last_packet_loss_pct == 100.0
+        assert device.last_status == STATE_PROBE_ERROR
+
+        apply_ping_result(device, _online_ping(avg=0.0), activity=activity)
+        assert device.last_status == STATE_ONLINE
+        assert (device.total_checks, device.success_checks, device.failed_checks) == (3, 2, 1)
+        assert len(device.history) == 3
+        assert device.uptime_pct == 66.67
+        assert device.consecutive_failures == 0
+        assert device.last_latency_ms == device.last_packet_loss_pct == 0.0
+        assert device.last_probe_error == "ping safety timeout"
+        assert device.last_probe_error_at == "2026-12-09T12:00:04"
+        assert [(row["result"], row["error"]) for row in reversed(activity.read())] == [
+            ("ONLINE", ""),
+            ("OFFLINE", "no ICMP reply"),
+            ("PROBE_ERROR", "ping unavailable"),
+            ("PROBE_ERROR", "ping safety timeout"),
+            ("ONLINE", ""),
+        ]
+
+    def test_engine_runs_cycles_with_mocked_ping(self, tmp_path, monkeypatch):
         def fake_ping(target, count=None, timeout_ms=None, executor=None):
             if target == "192.168.1.2":
                 return PingResult(target=target, sent=3, received=0,
-                                  packet_loss_pct=100.0, status="OFFLINE")
+                                  packet_loss_pct=100.0, status=RESULT_OFFLINE)
             return _online_ping()
 
         store = DeviceStore(str(tmp_path / "d.json"))
@@ -296,7 +456,79 @@ class TestProbeLogic:
         saved = json.loads((tmp_path / "d.json").read_text(encoding="utf-8"))
         assert len(saved) == 2
 
+    def test_worker_exception_returns_error_without_recording_downtime(self, tmp_path, monkeypatch):
+        path = tmp_path / "d.json"
+        store = DeviceStore.load(str(path))
+        device = store.add(_make_device())
+        alternate = store.add(_make_device(name="Switch1", ip="192.0.2.2"))
+        apply_ping_result(device, _online_ping(avg=9.5, loss=10.0))
+        measured = device.to_dict()["metrics"]
+        activity = Mock(spec=ActivityLog)
+        on_cycle = Mock()
+        monkeypatch.setattr(engine, "_iso_now", lambda: "2026-12-09T12:00:00")
+
+        def fake_ping(target, count):
+            if target == device.ip:
+                raise RuntimeError("unexpected synthetic failure")
+            return _online_ping()
+
+        monkeypatch.setattr(engine, "ping", fake_ping)
+        monitor = MonitorEngine(store, activity=activity)
+        assert monitor.run(cycles=1, on_cycle=on_cycle) == 1
+        error, ok = monitor.last_cycle_results
+        on_cycle.assert_called_once_with(1, [error, ok])
+        assert error.target == device.ip
+        assert error.status == RESULT_ERROR
+        assert error.error == "unexpected synthetic failure"
+        assert error.sent == error.received == 0
+        assert error.packet_loss_pct is None
+        assert alternate.last_status == STATE_ONLINE
+        activity.record.assert_any_call(device=device.name, operation="ping", result="PROBE_ERROR", error=error.error)
+        assert activity.record.call_count == 2
+        saved_device = DeviceStore.load(str(path)).get(device.id)
+        assert saved_device.to_dict()["metrics"] == {
+            **measured,
+            "last_status": STATE_PROBE_ERROR,
+            "last_probe_error": error.error,
+            "last_probe_error_at": "2026-12-09T12:00:00",
+        }
+
+    @pytest.mark.parametrize("execution_error", [False, True], ids=["measured", "probe-error"])
+    def test_activity_write_failure_does_not_reapply_result(self, tmp_path, monkeypatch, execution_error):
+        store = DeviceStore.load(str(tmp_path / "d.json"))
+        device = store.add(_make_device())
+        activity = Mock(spec=ActivityLog)
+        activity.record.side_effect = OSError("synthetic activity write failure")
+        result = PingResult(target=device.ip, status=RESULT_ERROR) if execution_error else _online_ping()
+        monkeypatch.setattr(engine, "ping", lambda *args, **kwargs: result)
+
+        monitor = MonitorEngine(store, activity=activity)
+        assert monitor.run_one_cycle() == [result]
+        activity.record.assert_called_once()
+        assert device.last_status == (STATE_PROBE_ERROR if execution_error else STATE_ONLINE)
+        assert device.total_checks == len(device.history) == (0 if execution_error else 1)
+        assert device.failed_checks == 0
+
     def test_engine_no_devices_returns_cleanly(self, tmp_path):
         store = DeviceStore(str(tmp_path / "d.json"))
         monitor = MonitorEngine(store, interval_sec=1)
         assert monitor.run(cycles=1) == 1
+
+
+def test_dashboard_summary_counts_probe_errors_and_keeps_zero_latency(tmp_path):
+    store = DeviceStore.load(str(tmp_path / "d.json"))
+    device = store.add(_make_device())
+    other = store.add(_make_device(name="Switch1", ip="192.0.2.2"))
+    apply_ping_result(device, PingResult(target=device.ip, status=RESULT_ERROR))
+
+    summary = compute_summary(store)
+    assert summary[STATE_PROBE_ERROR] == summary[STATE_UNKNOWN] == 1
+    assert summary[STATE_OFFLINE] == 0
+    assert summary["avg_latency_ms"] is None
+    assert summary["recent_failures"] == []
+
+    apply_ping_result(other, _online_ping(avg=0.0))
+    assert compute_summary(store)["avg_latency_ms"] == 0.0
+    assert counts_by_state(store) == {
+        STATE_ONLINE: 1, STATE_OFFLINE: 0, STATE_WARNING: 0, STATE_UNKNOWN: 0, STATE_PROBE_ERROR: 1,
+    }

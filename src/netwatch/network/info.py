@@ -166,8 +166,15 @@ def interfaces_from_windows(records: List[dict]) -> List[dict]:
             continue  # skip empty virtual adapters
 
         mac_raw = (fields.get("Physical Address", [""])[0] or "").replace("-", ":")
-        gateways = [_clean_windows_value(g) for g in fields.get("Default Gateway", [])]
-        gateways = [g for g in gateways if g and g not in ("0.0.0.0", "::")]
+        gateway = None
+        for candidate in " ".join(fields.get("Default Gateway", [])).split():
+            try:
+                address = ipaddress.IPv4Address(_clean_windows_value(candidate))
+            except ValueError:
+                continue
+            if not address.is_unspecified:
+                gateway = str(address)
+                break
         dns_raw = " ".join(fields.get("DNS Servers", []))
         dns = [d for d in re.split(r"\s+", dns_raw) if d]
 
@@ -177,7 +184,7 @@ def interfaces_from_windows(records: List[dict]) -> List[dict]:
                 "kind": record.get("kind", ""),
                 "mac": mac_raw.lower() or None,
                 "ipv4": ipv4,
-                "gateway": gateways[0] if gateways else None,
+                "gateway": gateway,
                 "dns": dns,
                 "description": (fields.get("Description", [""])[0] or "").strip(),
             }

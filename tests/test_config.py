@@ -66,6 +66,34 @@ class TestConfigMerging:
             AppConfig(root_dir=str(tmp_path), config_file=str(tmp_path / "missing.json"), env={})
         assert not (tmp_path / "data").exists()
 
+    @pytest.mark.parametrize("section, field, value", [
+        ("network", "ping_count", None),
+        ("network", "ping_timeout_ms", -2),
+        ("network", "tcp_timeout_sec", 0),
+        ("network", "tcp_timeout_sec", float("inf")),
+        ("monitoring", "interval_sec", False),
+        ("monitoring", "max_workers", 1.5),
+        ("monitoring", "latency_warn_ms", float("nan")),
+        ("monitoring", "packet_loss_warn_pct", 101),
+        ("troubleshooting", "critical_latency_ms", "fast"),
+        ("paths", "data_dir", None),
+        ("paths", "report_dir", " "),
+        ("paths", "log_dir", "a\x00b"),
+    ])
+    def test_invalid_settings_fail_before_creating_runtime_dirs(self, tmp_path, section, field, value):
+        config_path = _write(tmp_path, "explicit.json", json.dumps({section: {field: value}}))
+        with pytest.raises(ValueError, match=rf"{section}\.{field}"):
+            AppConfig(root_dir=str(tmp_path), config_file=config_path, env={})
+        assert {path.name for path in tmp_path.iterdir()} == {"explicit.json"}
+
+    def test_numeric_environment_overrides_use_declared_setting_types(self, tmp_path):
+        config_path = _write(tmp_path, "explicit.json", '{"network": {"ping_count": null}}')
+        config = AppConfig(root_dir=str(tmp_path), config_file=config_path, env={
+            "PING_COUNT": "2", "TCP_TIMEOUT": "0.25",
+        })
+        assert config.get("network", "ping_count") == 2
+        assert config.get("network", "tcp_timeout_sec") == 0.25
+
     def test_invalid_discovered_json_ignored(self, tmp_path):
         _write(tmp_path, "netwatch.json", "{ not json")
         config = AppConfig(root_dir=str(tmp_path), env={})

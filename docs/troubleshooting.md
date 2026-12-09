@@ -12,10 +12,12 @@ observations, not a definitive root cause.
 | PowerShell blocks `Activate.ps1` | Run `.\.venv\Scripts\python.exe` directly. No execution-policy change is needed. |
 | `No module named netwatch` or no `netwatch` command | Install from the checkout with the same venv interpreter: `python -m pip install -e .`. `python -m netwatch --help` checks the module without relying on the console command being on `PATH`. |
 | Install or import dependencies fail | In that venv, run `python -m pip --version` and `python -m pip check`. Install `.[dev]` for tests; `openpyxl` is installed with the app for XLSX. |
-| Local ping fails or shows a command error | Check that the OS `ping` utility is present, then try `ping 127.0.0.1` (Windows) or `ping -n -c 2 127.0.0.1` (Linux). Check the local error before interpreting a missing reply. |
+| `PROBE_ERROR` appears | Read the error in the activity log or report. Check that the OS `ping` utility is present and permitted, then try `ping 127.0.0.1` (Windows) or `ping -n -c 2 127.0.0.1` (Linux). An execution failure is not evidence of device downtime. |
+| Configuration reports an invalid value | Correct the named setting in the active JSON, `.env`, or process environment. Counts and intervals must be positive integers; timeouts and thresholds must be finite. |
 | Interface details are missing | Windows inventory parses `ipconfig /all`; localized labels can be unavailable. Linux uses `ip` from iproute2 and local route/resolver files where applicable. |
 | Monitoring starts with no targets | Check `--list-devices`, the active `NETWATCH_DATA_DIR`, and whether the intended entry is enabled. Repair a damaged device file from a private backup before trying to write to it. |
 | Monitoring or an export cannot write | Verify the configured data and report paths are writable directories, not files. Use a private directory you own; don't loosen permissions on shared directories. |
+| `Device store changed on disk` | Another operation changed the inventory after this process loaded it. Restart NetWatch to reload the latest file before writing or resuming the monitor. |
 | Report has no connectivity, ports, or findings rows | Check whether you used `--no-live`. It intentionally skips device diagnostics. Test live reports only with approved enabled entries. |
 
 ## How to trigger a diagnosis
@@ -59,7 +61,8 @@ record does not exist, or the resolver itself is down.
 **Severity:** CRITICAL. No further checks are possible for hostnames.
 
 ### Rule 2 - Host does not answer ICMP
-**Trigger:** DNS resolves (or target is an IP) but ping got no replies.
+**Trigger:** DNS resolves (or target is an IP) and a completed, interpretable
+ping result has no replies.
 
 **Meaning:** the device is offline, disconnected, on a different subnet,
 **or** a firewall/ACL silently drops ICMP. This is a classic false
@@ -69,6 +72,11 @@ positive source - a host that blocks ICMP looks "offline" to ping.
 
 **Key suggestion:** verify with a TCP test (e.g. port 80/443) before
 concluding the device is down.
+
+An execution failure instead produces a separate diagnostic about the local
+probe. Check the utility, OS permission, or reported error first. Monitoring
+excludes those errors from uptime and displays unavailable values if no valid
+sample has been collected.
 
 ### Rule 3 - High / critical latency
 **Trigger:** host answers ping with average latency at or above a threshold
@@ -136,6 +144,7 @@ availability*:
 | Replies | `CLOSED` | `CLOSED` | Host responds to ICMP, but neither port accepts a connection. |
 | Replies | `TIMEOUT` | `TIMEOUT` | Host responds to ICMP, but the TCP attempts did not complete; check filtering and the path. |
 | No replies | Not checked | Not checked | Host may be down, unreachable, or blocking ICMP. |
+| Probe execution error | Not checked | Not checked | No reachability measurement; inspect the local error. |
 
 When ICMP is blocked, test the expected and authorized TCP port separately.
 A TCP timeout is not proof of filtering, and an open port is not proof of

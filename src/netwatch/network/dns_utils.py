@@ -11,18 +11,25 @@ import socket
 from typing import List, Optional
 
 from ..models.results import DnsResult
-from .validators import validate_ipv4
+from .validators import validate_ipv4, validate_target
 
 
 def resolve_hostname(host: str, timeout_sec: float = 3.0) -> DnsResult:
-    """Resolve ``host`` (hostname) to its IPv4 addresses.
+    """Resolve a hostname to IPv4 addresses or return a supplied IPv4 literal.
 
-    Callers validate hostnames first. ``timeout_sec`` is retained for callers,
-    but the system resolver controls its own timeout.
+    Invalid targets never reach the system resolver, which controls its own
+    timeout. ``timeout_sec`` is retained for callers.
     """
+    valid, reason = validate_target(host)
+    if not valid:
+        return DnsResult(target=host, error=reason)
+    host = host.strip()
+    if validate_ipv4(host):
+        return DnsResult(target=host, resolved=True, addresses=[host])
+
     result = DnsResult(target=host)
     try:
-        infos = socket.getaddrinfo(host.strip(), None, socket.AF_INET, socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
         addresses: List[str] = []
         for info in infos:
             ip = info[4][0]
@@ -50,8 +57,12 @@ def reverse_lookup(ip: str, timeout_sec: float = 3.0) -> Optional[str]:
     """
     if not isinstance(ip, str):
         return None
+    ip = ip.strip()
+    tail = ip.rsplit(":", 1)[-1]
+    if "%" in ip or ("." in tail and not validate_ipv4(tail)):
+        return None
     try:
-        address = ipaddress.ip_address(ip.strip())
+        address = ipaddress.ip_address(ip)
         mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
         if address.is_loopback or (mapped is not None and mapped.is_loopback):
             return None
@@ -62,17 +73,8 @@ def reverse_lookup(ip: str, timeout_sec: float = 3.0) -> Optional[str]:
 
 
 def resolve_to_ip(target: str, timeout_sec: float = 3.0) -> DnsResult:
-    """Resolve an IP literal or hostname target to an IPv4 address list.
-
-    Use this for targets (hostnames or IPs). For hostnames this performs a
-    real lookup; IP literals are echoed back unchanged.
-    """
-    if not target:
-        return DnsResult(target=target, resolved=False, error="empty target")
-    cleaned = target.strip()
-    if validate_ipv4(cleaned):
-        return DnsResult(target=cleaned, resolved=True, addresses=[cleaned])
-    return resolve_hostname(cleaned, timeout_sec=timeout_sec)
+    """Resolve a validated IPv4 literal or hostname target."""
+    return resolve_hostname(target, timeout_sec=timeout_sec)
 
 
 def _friendly_gaierror(exc: socket.gaierror) -> str:

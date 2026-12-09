@@ -15,9 +15,11 @@ from typing import Any, Dict, List
 
 from openpyxl import Workbook
 from openpyxl.cell import Cell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
+from ..models.results import STATE_PROBE_ERROR
 from .service import (
     CONNECTIVITY_FIELDS,
     DEVICE_FIELDS,
@@ -36,6 +38,7 @@ _STATUS_FONTS = {
     "OFFLINE": Font(bold=True, color="DC2626"),
     "CLOSED": Font(bold=True, color="DC2626"),
     "ERROR": Font(bold=True, color="DC2626"),
+    "PROBE_ERROR": Font(bold=True, color="D97706"),
     "FAIL": Font(bold=True, color="DC2626"),
     "CRITICAL": Font(bold=True, color="DC2626"),
     "WARNING": Font(bold=True, color="D97706"),
@@ -68,8 +71,11 @@ def write_xlsx(data: Dict[str, Any], path: str) -> None:
 
 
 def _write_cell(sheet: Worksheet, row: int, column: int, value: Any) -> Cell:
+    if isinstance(value, str):
+        # Diagnostic messages may contain control characters that XML cannot store.
+        value = ILLEGAL_CHARACTERS_RE.sub("", value)
     cell = sheet.cell(row=row, column=column, value=value)
-    if isinstance(value, str) and value.startswith("="):
+    if isinstance(value, str):
         cell.data_type = "s"
     return cell
 
@@ -99,6 +105,7 @@ def _fill_summary(sheet: Worksheet, data: Dict[str, Any]) -> None:
         ("Offline", summary.get("offline")),
         ("Warning", summary.get("warning")),
         ("Unknown", summary.get("unknown")),
+        ("Probe errors", summary.get(STATE_PROBE_ERROR, 0)),
         ("Average latency (ms)", summary.get("avg_latency_ms")),
     ]:
         sheet.cell(row=row, column=1, value=label)
@@ -147,7 +154,7 @@ def _fill_table(
     for row_index, record in enumerate(rows, start=2):
         for column, field in enumerate(fields, start=1):
             value = record.get(field)
-            cell = _write_cell(sheet, row_index, column, "" if value is None else value)
+            cell = _write_cell(sheet, row_index, column, value)
             if field in ("status", "severity"):
                 font = _STATUS_FONTS.get(str(value).upper())
                 if font is not None:

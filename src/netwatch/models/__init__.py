@@ -12,6 +12,7 @@ from .results import (
     RESULT_WARNING,
     STATE_OFFLINE,
     STATE_ONLINE,
+    STATE_PROBE_ERROR,
     STATE_UNKNOWN,
     STATE_WARNING,
     DnsResult,
@@ -41,4 +42,5 @@ __all__ = [
     "STATE_OFFLINE",
     "STATE_WARNING",
     "STATE_UNKNOWN",
+    "STATE_PROBE_ERROR",
 ]

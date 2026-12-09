@@ -2,8 +2,8 @@
 
 # ---------------------------------------------------------------------------
 # Global thresholds used by connectivity checks, monitoring and the
-# troubleshooting engine. Every value here is overrideable via
-# ``netwatch.json`` or the ``.env`` file.
+# troubleshooting engine. JSON can override supported settings; .env applies
+# only the keys listed in .env.example.
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
@@ -25,7 +25,7 @@ DEFAULT_CONFIG = {
         "ping_timeout_ms": 2000,
         # Seconds to wait for a TCP connect when checking a port.
         "tcp_timeout_sec": 3,
-        # Seconds to wait for a service banner after a successful connect.
+        # Legacy key, not used. TCP banner reads have a fixed bounded timeout.
         "banner_timeout_sec": 1,
         # Most common TCP ports checked by default.
         "default_ports": [22, 23, 25, 53, 80, 110, 143, 443, 445, 3389],
@@ -41,9 +41,9 @@ DEFAULT_CONFIG = {
         "latency_warn_ms": 150,
         # Packet-loss percentage at/above which a device moves to WARNING.
         "packet_loss_warn_pct": 20.0,
-        # How many probe results are retained per device (ring buffer).
+        # Legacy keys, not used. History size is stored per device;
+        # the engine saves after every completed monitoring cycle.
         "history_size": 60,
-        # Persist the device store to disk every N cycles.
         "save_every_cycles": 5,
     },
     "troubleshooting": {
@@ -54,6 +54,8 @@ DEFAULT_CONFIG = {
         # Any packet loss above 0% triggers an instability finding.
     },
     "report": {
+        # Legacy keys, not used. Live reports run diagnostics for enabled
+        # devices, and --no-live skips device diagnostics entirely.
         "auto_port_targets": True,
         "port_targets_limit": 5,
     },
