@@ -9,7 +9,10 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.tox/
+.nox/
 .coverage
+.coverage.*
 htmlcov/
 
 # ---- Virtual environments ----
@@ -20,26 +23,32 @@ ENV/
 
 # ---- Secrets / environment ----
 .env
-.env.local
+.env.*
+!.env.example
+/netwatch.json
+/.netrc
+/credentials*.json
+/secrets*.json
+/*.pem
+/*.key
+/*.pfx
 
 # ---- Application runtime data ----
 # Never commit monitored devices, logs or reports that may contain
 # internal addressing information.
-data/
-logs/*
-!logs/.gitkeep
-reports/*
-!reports/.gitkeep
+/data/*
+!/data/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/reports/*
+!/reports/.gitkeep
+/*.log
 
 # ---- Editor / OS ----
 .idea/
 .vscode/
 *.swp
+*.swo
 .DS_Store
 Thumbs.db
-# NetWatch runtime output
-logs/*
-!logs/.gitkeep
-
-reports/*
-!reports/.gitkeep
+Desktop.ini

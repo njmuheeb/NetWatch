@@ -12,11 +12,13 @@ can be injected to avoid any real network activity.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import csv
 import datetime
 import json
 import logging
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 from .. import __version__
@@ -43,11 +45,34 @@ CONNECTIVITY_FIELDS = [
 ]
 PORT_FIELDS = ["host", "target", "port", "service", "status", "banner", "detail"]
 FINDING_FIELDS = ["target", "severity", "title", "detail", "suggestions"]
+_CSV_SECTIONS = (
+    ("devices", DEVICE_FIELDS),
+    ("connectivity", CONNECTIVITY_FIELDS),
+    ("ports", PORT_FIELDS),
+    ("findings", FINDING_FIELDS),
+)
+_REPORT_SUFFIXES = (".json", ".html", ".xlsx") + tuple(
+    f"_{section}.csv" for section, _ in _CSV_SECTIONS
+)
+_CSV_RISKY_PREFIX = re.compile(r"\s*[=+\-@\x00-\x1f\x7f-\x9f\uff1d\uff0b\uff0d\uff20]")
+_WINDOWS_DEVICE_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"{kind}{digit}" for kind in ("COM", "LPT") for digit in "123456789\u00b9\u00b2\u00b3"),
+}
 
 
 def _timestamp_stem(now: Optional[datetime.datetime] = None) -> str:
     moment = now or datetime.datetime.now()
     return "netwatch_report_" + moment.strftime("%Y%m%d_%H%M%S")
+
+
+def _validate_stem(stem: str) -> None:
+    if (
+        not isinstance(stem, str) or not stem or stem.endswith((" ", "."))
+        or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in stem)
+        or stem.partition(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICE_NAMES
+    ):
+        raise ValueError("report filename stem must be a valid single filename component")
 
 
 def _fmt(value: Any) -> Any:
@@ -88,7 +113,6 @@ def build_report_data(
     net_info: Optional[NetInfo] = None,
 ) -> Dict[str, Any]:
     """Collect everything needed for a report into one JSON-safe dictionary."""
-    now = datetime.datetime.now().isoformat(timespec="seconds")
     diag = diag_fn or _diag_target
 
     # Local system / network facts.
@@ -109,6 +133,7 @@ def build_report_data(
     enabled = [d for d in store.all() if d.enabled]
     for device in enabled:
         if run_live:
+            device = deepcopy(device)
             outcome = diag(device, config, activity=activity)
         else:
             outcome = None
@@ -149,10 +174,10 @@ def build_report_data(
         "generator": {
             "name": "NetWatch",
             "version": __version__,
-            "generated_at": now,
+            "generated_at": _iso_now(),
             "note": (
-                "Generated locally. Checks were performed only against devices "
-                "explicitly configured by the operator."
+                "Generated locally. Live checks ran only for enabled inventory entries."
+                if run_live else "Generated locally without live device checks."
             ),
         },
         "system": system_dict,
@@ -231,30 +256,27 @@ def write_json(data: Dict[str, Any], path: str) -> None:
         json.dump(data, handle, indent=2, default=str)
 
 
+def _csv_cell(value: Any) -> Any:
+    # CSV quoting alone does not stop spreadsheets from interpreting cell text.
+    if isinstance(value, str) and _CSV_RISKY_PREFIX.match(value):
+        return "'" + value
+    return value
+
+
 def write_csv(data: Dict[str, Any], directory: str, stem: str) -> List[str]:
     """Write CSV exports (devices / connectivity / ports / findings)."""
+    _validate_stem(stem)
     written: List[str] = []
-
-    def _dump(filename: str, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
-        path = os.path.join(directory, filename)
+    for section, fieldnames in _CSV_SECTIONS:
+        path = os.path.join(directory, f"{stem}_{section}.csv")
         with open(path, "w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
-            for row in rows:
-                writer.writerow({key: "" if row.get(key) is None else row.get(key) for key in fieldnames})
+            for row in data.get(section, []):
+                if section == "findings":
+                    row = {**row, "suggestions": " | ".join(row.get("suggestions", []))}
+                writer.writerow({key: _csv_cell(row.get(key)) for key in fieldnames})
         written.append(path)
-
-    _dump(f"{stem}_devices.csv", DEVICE_FIELDS, data.get("devices", []))
-    _dump(f"{stem}_connectivity.csv", CONNECTIVITY_FIELDS, data.get("connectivity", []))
-    _dump(f"{stem}_ports.csv", PORT_FIELDS, data.get("ports", []))
-    _dump(
-        f"{stem}_findings.csv",
-        FINDING_FIELDS,
-        [
-            {**row, "suggestions": " | ".join(row.get("suggestions", []))}
-            for row in data.get("findings", [])
-        ],
-    )
     return written
 
 
@@ -282,8 +304,9 @@ def generate_report(
     default each device goes through :func:`_diag_target`. ``net_info``
     lets tests supply local network facts without invoking the OS.
     """
+    if stem is not None:
+        _validate_stem(stem)
     out_dir = out_dir or config.report_dir
-    stem = stem or _timestamp_stem()
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError as exc:
@@ -293,6 +316,16 @@ def generate_report(
         config, store, activity=activity, run_live=run_live,
         diag_fn=diag_fn, net_info=net_info,
     )
+    if stem is None:
+        # An earlier export may have left only some of its files.
+        base_stem = stem = _timestamp_stem()
+        index = 1
+        while any(
+            os.path.lexists(os.path.join(out_dir, stem + suffix))
+            for suffix in _REPORT_SUFFIXES
+        ):
+            index += 1
+            stem = f"{base_stem}_{index}"
 
     paths: Dict[str, str] = {}
     json_path = os.path.join(out_dir, f"{stem}.json")

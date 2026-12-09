@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "netwatch"
 version = "1.0.0"
-description = "NetWatch - Network Monitoring & Troubleshooting Toolkit (portfolio project)"
+description = "Local network diagnostics and device monitoring for IT support"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
@@ -21,7 +21,6 @@ keywords = [
     "it-support",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Information Technology",
     "Intended Audience :: System Administrators",
@@ -35,7 +34,10 @@ classifiers = [
 dependencies = ["openpyxl>=3.1"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4", "openpyxl>=3.1"]
+dev = ["pytest>=7.4"]
+
+[project.urls]
+Repository = "https://github.com/njmuheeb/NetWatch"
 
 [project.scripts]
 netwatch = "netwatch.main:main"

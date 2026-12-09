@@ -11,7 +11,7 @@ without needing a real network.
 
 Security notes
 --------------
-* The target is validated by the caller (IPv4 or hostname only).
+* The target is validated before launching ping (IPv4 or hostname only).
 * ``subprocess.run`` is called with a list of arguments and ``shell=False``,
   so the target can never be interpreted as a command.
 * Fixed command-line flags only - the user cannot inject ping options.
@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from ..models.results import RESULT_ERROR, RESULT_OFFLINE, RESULT_ONLINE, RESULT_WARNING, PingResult
+from .validators import validate_target
 
 logger = logging.getLogger("netwatch.network.ping")
 
@@ -166,7 +167,7 @@ def _build_command(target: str, count: int, timeout_ms: int) -> List[str]:
     if _WINDOWS:
         return ["ping", "-n", str(count), "-w", str(timeout_ms), target]
     timeout_sec = max(1, round(timeout_ms / 1000))
-    return ["ping", "-c", str(count), "-W", str(timeout_sec), target]
+    return ["ping", "-n", "-c", str(count), "-W", str(timeout_sec), target]
 
 
 def ping(
@@ -177,10 +178,13 @@ def ping(
 ) -> PingResult:
     """Ping ``target`` and return a :class:`PingResult`.
 
-    ``target`` must already be validated (IPv4 address or hostname). The
-    ``executor`` parameter is used only by tests to inject a fake subprocess
-    runner; production code uses ``subprocess.run``.
+    Invalid targets return an error without launching a process. ``executor``
+    lets tests supply a fake runner instead of ``subprocess.run``.
     """
+    valid, reason = validate_target(target)
+    if not valid:
+        return PingResult(target=target, status=RESULT_ERROR, error=reason)
+    target = target.strip()
     count = count or 4
     count = max(1, min(count, 20))
     timeout_ms = timeout_ms or 2000

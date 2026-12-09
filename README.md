@@ -2,17 +2,25 @@
 
 **Local network diagnostics and device monitoring for IT support.**
 
-NetWatch is a Python command-line toolkit for investigating connectivity issues
-on Windows and Linux. It helps a technician separate local configuration
-problems, failed name resolution, missing ICMP replies, and unavailable TCP
-services. Use it to check a single target, observe a manually maintained device
-list, and export a point-in-time report for a support handoff.
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB)](pyproject.toml)
+[![MIT License](https://img.shields.io/badge/License-MIT-2f855a)](LICENSE)
 
-The project demonstrates IPv4 subnetting, DNS and reverse DNS, ICMP latency and
-loss, TCP reachability, and rule-based diagnosis. Results stay local; no hosted
-account or API key is required.
+When a service stops responding, one ping cannot tell you whether the local
+configuration, name resolution, network path, or TCP listener is at fault.
+NetWatch gives a technician a consistent way to collect that evidence, track
+changes on a known device list, and hand off a point-in-time report.
 
-## Features
+[Demo gallery](#screenshots--demo) | [Quick start](#quick-start) |
+[Architecture](#architecture) | [Verification](#testing-and-verification)
+
+## Project Objectives
+
+- Use IPv4 addressing, subnetting, gateways, and DNS to establish a baseline.
+- Keep ICMP reachability, packet loss, and TCP service reachability distinct.
+- Turn observations into troubleshooting steps, monitoring history, and a local
+  support report without automatic discovery, credentials, or a hosted service.
+
+## Key Features
 
 | Feature | What it shows |
 | --- | --- |
@@ -26,11 +34,10 @@ account or API key is required.
 
 ## Screenshots / Demo
 
-These Windows captures show real command output and a rendered live HTML
-report. The port check, troubleshooting, and monitoring use loopback; the
-public connectivity demo shows ICMP to `8.8.8.8`. Host and network identifiers
-were removed before rendering the public copies. See the
-[capture notes](docs/screenshots.md) for the commands and scope.
+These captures show actual Windows command output and a live HTML report for
+`Local Computer` at `127.0.0.1`. All demo probes stayed on loopback. Host and
+network identifiers were removed from the public copies. See the
+[capture notes](docs/screenshots.md) for results, scope, and reproduction steps.
 
 ![NetWatch interactive menu at the selection prompt](docs/screenshots/01-interactive-menu.png)
 
@@ -39,7 +46,7 @@ were removed before rendering the public copies. See the
 
 ![Local network inventory with identifying fields redacted](docs/screenshots/02-network-information.png)
 
-![Public connectivity check showing four ICMP replies and zero loss](docs/screenshots/03-connectivity-test.png)
+![Loopback connectivity check showing four ICMP replies and zero loss](docs/screenshots/03-connectivity-test.png)
 
 ![TCP port 8080 open on the temporary loopback listener](docs/screenshots/04-port-service-check.png)
 
@@ -61,7 +68,7 @@ were removed before rendering the public copies. See the
 <details>
 <summary>Test results and VS Code project structure</summary>
 
-![Pytest summary showing 85 tests passed on Windows with Python 3.14.11](docs/screenshots/09-test-results.png)
+![Pytest summary: 237 passed on Windows with Python 3.14.11](docs/screenshots/09-test-results.png)
 
 ![NetWatch packages and test files in the VS Code Explorer](docs/screenshots/10-project-structure.png)
 
@@ -69,10 +76,11 @@ were removed before rendering the public copies. See the
 
 ## Installation
 
-NetWatch declares **Python 3.8+** and uses the system `ping` command. Linux
-interface collection uses `ip` where available, with partial local-file
-fallbacks. Installation includes `openpyxl` for XLSX export; the diagnostics
-and other report formats use the Python standard library.
+Use Git, a Python virtual environment, a recent `pip`, and the system `ping`
+command. NetWatch declares **Python 3.8+**; use a currently maintained Python
+release for day-to-day work. On Linux, install your distribution's `ping` and
+`ip` tools for connectivity and full interface inventory. No elevation is
+needed for the project install.
 
 ```bash
 git clone https://github.com/njmuheeb/NetWatch.git
@@ -95,59 +103,81 @@ python3 -m venv .venv
 .venv/bin/python -m netwatch
 ```
 
-## Usage
+## Quick Start
 
-Use the virtual environment's interpreter in place of `python` if the
-environment isn't active. Keep raw terminal output and generated reports
-private. Run checks only against targets and services you are authorized to
-test. These examples use loopback, not a subnet or an external service.
+Use the virtual environment's interpreter in place of `python` if it isn't on
+your `PATH`. Start with `--help`, inspect local network settings with `--info`,
+and try loopback before checking an authorized device. Keep raw output private.
 
 ```bash
-# Interactive menu
-python -m netwatch
-
-# Local inventory and single-target diagnostics
+python -m netwatch --help
 python -m netwatch --info
 python -m netwatch --check 127.0.0.1
-python -m netwatch --ports 127.0.0.1 --port 8080
-python -m netwatch --troubleshoot 127.0.0.1
 ```
 
-Valid `--port` arguments replace the default port list. The example shows an
-open result only if a service is listening on loopback TCP/8080. A TCP handshake
-does not verify the application protocol, and a missed ping does not by itself
-prove the target is down.
+## CLI Usage
 
-## Workflow
+`python -m netwatch` opens the menu. The installed `netwatch` command runs the
+same entry point. Use `--help` for the full list of supported arguments.
+
+| Command | Purpose |
+| --- | --- |
+| `python -m netwatch --ports 127.0.0.1 --port 8080` | Check only TCP/8080. `OPEN` requires a local listener. |
+| `python -m netwatch --troubleshoot 127.0.0.1` | Check ICMP, then TCP/80 and TCP/443 if ICMP replies arrive. |
+| `python -m netwatch --list-devices` | Verify the active inventory before monitoring. |
+| `python -m netwatch --report --no-live` | Export stored device metrics without live device diagnostics. |
+
+Explicit `--port` values replace the normal defaults. Invalid explicit ports
+are rejected instead of falling back to broader checks.
+
+## Troubleshooting Workflow
 
 1. **Establish a baseline.** Inspect local inventory (`2`) and use a
    single-target connectivity check (`3`) to distinguish resolution from reachability.
 2. **Check the expected service.** Use the TCP check (`4`) and the troubleshooting
    assistant (`5`) to narrow the problem and choose the next confirmation step.
-3. **Observe an authorized device.** Add it under Device Management (`6`),
-   start monitoring (`7`), and review status and activity on the dashboard (`1`).
-4. **Export evidence.** Use Generate Report (`A`) and open the HTML file locally.
-   Share only a reviewed, redacted copy if the report leaves your environment.
+3. **Confirm the finding.** An open TCP port is not proof that the application
+   protocol works. A missed ICMP reply does not establish that a host is down.
+   Compare the findings with service configuration or local logs before acting.
 
-For a bounded local demo, use a fresh device store. Check `--list-devices`
-before starting; monitoring and live reports use **every enabled entry**.
+See the [troubleshooting guide](docs/troubleshooting.md) for setup and common
+failure cases.
+
+## Monitoring Workflow
+
+Use a [fresh runtime directory](docs/screenshots.md#reproduce-the-loopback-demo)
+for a demo, and confirm `--list-devices` contains only the intended entries.
+Monitoring and live reports use **every enabled entry**.
 
 ```bash
 python -m netwatch --add-device "Local Computer" 127.0.0.1 PC
 python -m netwatch --list-devices
 python -m netwatch --monitor-cycles 2
-python -m netwatch --report --no-live
-python -m netwatch --report
 ```
 
-The default monitoring interval is 30 seconds. Reports are written under
-`reports/` by default. `--no-live` uses stored device metrics without running
-device diagnostics, but still collects local system and interface information.
-The live export refreshes report metrics with one additional diagnostic per
-enabled device. See [security and privacy](docs/security.md) for the probe
-scope, storage paths, and publishing checklist.
+The menu equivalents are Device Management (`6`) and Start Monitoring (`7`).
+The default monitoring interval is 30 seconds. Use Dashboard (`1`) to review
+statuses, loss, and recent activity. Uptime is a ratio of successful checks.
+
+## Report Generation
+
+Run `python -m netwatch --report` or choose Generate Report (`A`) in the menu.
+The default destination is `reports/`; open the HTML file locally. The live
+mode adds one troubleshooting pass per enabled device to the snapshot. With
+`--no-live`, no device probes run, but the report still includes local inventory.
+
+| Format | Use |
+| --- | --- |
+| HTML | Read a self-contained summary, inventory, and available check details. |
+| JSON | Parse the complete structured snapshot. |
+| CSV | Import separate devices, connectivity, ports, and findings tables. |
+| XLSX | View the same evidence alongside a formatted summary in a workbook. |
 
 ## Architecture
+
+Python's standard library handles DNS, ICMP via the OS `ping` tool, TCP
+connections, configuration, and the core exports. `openpyxl` produces XLSX;
+`pytest` exercises the application and GitHub Actions runs the test matrix.
 
 | Layer | Responsibilities |
 | --- | --- |
@@ -157,23 +187,38 @@ scope, storage paths, and publishing checklist.
 | `reports/` | Assemble stored or live data and write JSON, CSV, HTML, and XLSX |
 | `config/`, `core/`, `models/`, `utils/` | Configuration, activity logging, typed results, and shared file helpers |
 
-The source is in `src/netwatch/`; `tests/` exercises parsers, rules, monitoring,
-configuration, and exporters. See the [architecture guide](docs/architecture.md)
-for data flow, runtime paths, and configuration precedence, and the
-[troubleshooting guide](docs/troubleshooting.md) for interpreting findings.
+```text
+.github/workflows/   Automated test workflow
+docs/                Operator guides and screenshot gallery
+src/netwatch/        Application and report exporters
+tests/               Regression and unit tests
+pyproject.toml       Package, entry points, and test configuration
+```
 
-## Testing
+The [architecture guide](docs/architecture.md) covers data flow, runtime paths,
+and configuration precedence.
 
-**Verified on Windows with Python 3.14.11: 85 passed.**
+## Testing and Verification
+
+**Verified on Windows with Python 3.14.11: 237 tests passed.**
 
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-Tests mock DNS, ping, and device diagnostics where appropriate. The suite also
-uses real loopback TCP connections, and a report test collects local network
-inventory into temporary files. It does not require a reachable public target.
+The tests exercise Windows and Linux parser fixtures, CLI input, device
+persistence, monitoring, and report safety without requiring a public target
+or real host inventory. The [test workflow](.github/workflows/tests.yml) runs
+dependency, compilation, and test checks on Windows and Linux.
+
+## Security and Privacy
+
+NetWatch accepts one explicit target or a manually managed device list. Target
+validation is not authorization. Use it only against systems you own or have
+permission to test. Reports, device state, and logs can contain private
+infrastructure data even when no live checks run. See the
+[security guide](docs/security.md) before sharing any output.
 
 ## Limitations
 
@@ -186,4 +231,12 @@ inventory into temporary files. It does not require a reachable public target.
 - OS commands and their output matter. Localized Windows `ping` or `ipconfig`
   output may not parse as expected.
 
-**License:** [MIT](LICENSE).
+## Future Enhancements
+
+Possible extensions, not implemented today: historical latency trends,
+notifications on state changes, and IPv6 probe support.
+
+## License and Attribution
+
+[NetWatch Contributors](https://github.com/njmuheeb/NetWatch/graphs/contributors)
+maintain the project under the [MIT License](LICENSE).

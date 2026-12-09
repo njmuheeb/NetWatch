@@ -75,6 +75,7 @@ class Device:
                 "last_failure": self.last_failure,
                 "last_check": self.last_check,
                 "last_status": self.last_status,
+                "history_size": self.history_size,
                 "history": [dict(record.__dict__) for record in self.history],
             },
         }
@@ -150,15 +151,11 @@ class Device:
             self.uptime_pct = round(self.success_checks / self.total_checks * 100.0, 2)
 
         # Maintain a small latency history (average of successful checks only).
-        recent = [r.latency_ms for r in self.history if r.latency_ms is not None and r.ok]
-        if avg_latency_ms is not None:
-            recent.append(avg_latency_ms)
-        if recent:
-            self.avg_latency_ms = round(sum(recent) / len(recent), 2)
-
         size = history_size or self.history_size
         self.history.append(ProbeRecord(timestamp=timestamp, latency_ms=avg_latency_ms, ok=ok))
         self.history = self.history[-size:]
+        recent = [r.latency_ms for r in self.history if r.latency_ms is not None and r.ok]
+        self.avg_latency_ms = round(sum(recent) / len(recent), 2) if recent else None
 
     def apply_status(self, status: str) -> None:
         """Store the state derived from the last probe (online/offline/warning)."""

@@ -1,13 +1,3 @@
-# ------------------------------------------------------------------
-# NetWatch runtime dependencies:
-#   - openpyxl generates the Excel (.xlsx) report. The rest of the
-#     application uses ONLY the Python 3 standard library, and every
-#     other report format (JSON / CSV / HTML) works without openpyxl.
-#
-# The development dependency below is only needed when running the
-# automated test suite. Install it with:
-#     pip install -r requirements.txt
-# or simply:      pip install pytest
-# ------------------------------------------------------------------
-openpyxl>=3.1
-pytest>=7.4
+# Install from the project root: python -m pip install -r requirements.txt
+# Dependencies and extras are defined in pyproject.toml.
+-e .[dev]

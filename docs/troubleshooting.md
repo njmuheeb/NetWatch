@@ -4,6 +4,20 @@ Use the troubleshooting assistant to separate name resolution, host
 reachability, and TCP service availability. Findings are explanations of
 observations, not a definitive root cause.
 
+## Installation and runtime problems
+
+| Symptom | What to check |
+| --- | --- |
+| `python` or `python3` is missing | Check the interpreter version and use the platform setup in the [README](../README.md#installation). Activate the venv or run its Python by path. |
+| PowerShell blocks `Activate.ps1` | Run `.\.venv\Scripts\python.exe` directly. No execution-policy change is needed. |
+| `No module named netwatch` or no `netwatch` command | Install from the checkout with the same venv interpreter: `python -m pip install -e .`. `python -m netwatch --help` checks the module without relying on the console command being on `PATH`. |
+| Install or import dependencies fail | In that venv, run `python -m pip --version` and `python -m pip check`. Install `.[dev]` for tests; `openpyxl` is installed with the app for XLSX. |
+| Local ping fails or shows a command error | Check that the OS `ping` utility is present, then try `ping 127.0.0.1` (Windows) or `ping -n -c 2 127.0.0.1` (Linux). Check the local error before interpreting a missing reply. |
+| Interface details are missing | Windows inventory parses `ipconfig /all`; localized labels can be unavailable. Linux uses `ip` from iproute2 and local route/resolver files where applicable. |
+| Monitoring starts with no targets | Check `--list-devices`, the active `NETWATCH_DATA_DIR`, and whether the intended entry is enabled. Repair a damaged device file from a private backup before trying to write to it. |
+| Monitoring or an export cannot write | Verify the configured data and report paths are writable directories, not files. Use a private directory you own; don't loosen permissions on shared directories. |
+| Report has no connectivity, ports, or findings rows | Check whether you used `--no-live`. It intentionally skips device diagnostics. Test live reports only with approved enabled entries. |
+
 ## How to trigger a diagnosis
 
 ```bash
@@ -17,7 +31,8 @@ python -m netwatch --troubleshoot 127.0.0.1
 For a single target NetWatch performs, in order:
 
 1. **Name resolution.** For a hostname, resolve IPv4 and use the first address.
-   For an IPv4 literal, attempt an informational reverse lookup instead.
+   For a non-loopback IPv4 literal, attempt an informational reverse lookup
+   instead. `127.0.0.1` skips PTR.
 2. **ICMP ping.** Send three echo requests by default, using the monitoring
    ping count setting.
 3. **TCP checks on ports 80 and 443.** Attempt these only after an ICMP reply.

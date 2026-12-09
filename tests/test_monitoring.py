@@ -60,15 +60,22 @@ class TestDeviceMetrics:
                                 timestamp=f"t{i}")
         assert len(device.history) == 5
         assert device.history[-1].timestamp == "t9"
+        assert device.avg_latency_ms == 7.0
+        for i in range(5):
+            device.record_probe(ok=False, avg_latency_ms=None, packet_loss_pct=100.0,
+                                timestamp=f"failed{i}")
+        assert device.avg_latency_ms is None
 
     def test_serialization_roundtrip(self):
         device = _make_device()
+        device.history_size = 7
         device.record_probe(ok=True, avg_latency_ms=9.5, packet_loss_pct=0.0, timestamp="t1")
         restored = Device.from_dict(device.to_dict())
         assert restored.name == device.name
         assert restored.ip == device.ip
         assert restored.uptime_pct == device.uptime_pct
         assert restored.avg_latency_ms == device.avg_latency_ms
+        assert restored.history_size == 7
 
 
 class TestDeviceStore:
@@ -110,7 +117,7 @@ class TestDeviceStore:
         path = tmp_path / "d.json"
         store = DeviceStore(str(path))
         device = store.add(_make_device())
-        store.update(device.id, ip="192.168.1.10", description="core")
+        assert store.update(device.id, ip="192.168.1.10", description="core") is device
         assert store.get(device.id).ip == "192.168.1.10"
 
         assert store.remove(device.id) is True
@@ -121,15 +128,123 @@ class TestDeviceStore:
         store = DeviceStore(str(tmp_path / "d.json"))
         store.add(_make_device())
         other = store.add(_make_device(name="Switch1", ip="192.168.1.2"))
+        other.record_probe(ok=True, avg_latency_ms=10.0, packet_loss_pct=0.0, timestamp="t1")
         with pytest.raises(DeviceStoreError):
             store.update(other.id, name="Router1")
-        assert store.get(other.id).name == "Switch1"  # rolled back
+        assert store.get(other.id) is other
+        assert other.name == "Switch1"
+        assert other.total_checks == 1  # No reload that discards unsaved metrics.
 
-    def test_corrupt_file_loads_empty(self, tmp_path):
+    @pytest.mark.parametrize("content", [b"{ not valid json", b"{}", b"null", b"\xff"])
+    def test_corrupt_file_loads_empty_without_overwriting(self, tmp_path, content, caplog):
         path = tmp_path / "d.json"
-        path.write_text("{ not valid json")
+        path.write_bytes(content)
         store = DeviceStore.load(str(path))
         assert store.count() == 0
+        assert "leaving it unchanged" in caplog.text
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            store.save()
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            DeviceStore(str(path)).add(_make_device())
+        assert path.read_bytes() == content
+
+    def test_unreadable_store_is_not_treated_as_missing(self, tmp_path):
+        path = tmp_path / "d.json"
+        path.mkdir()
+        store = DeviceStore.load(str(path))
+        assert store.count() == 0
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            store.save()
+
+    def test_repair_and_reload_allows_writes(self, tmp_path):
+        path = tmp_path / "d.json"
+        path.write_text("{ not valid json", encoding="utf-8")
+        store = DeviceStore.load(str(path))
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            store.save()
+
+        path.write_text("[]", encoding="utf-8")
+        store.reload()
+        device = store.add(_make_device())
+        assert store.save() is True
+        assert DeviceStore.load(str(path)).get(device.id).to_dict() == device.to_dict()
+
+    @pytest.mark.parametrize("bad_fields", [
+        None,
+        {"ip": "192.0.2.0/24"},
+        {"ip": "192.0.2.999"},
+        {"ip": "router\n.example"},
+        {"ip": "router.example.."},
+        {"ip": 12345},
+        {"name": False},
+        {"device_type": "invalid type"},
+        {"enabled": "false"},
+        {"metrics": []},
+        {"metrics": {"last_status": "invalid state"}},
+        {"metrics": {"avg_latency_ms": "fast"}},
+        {"metrics": {"last_latency_ms": float("inf")}},
+        {"metrics": {"total_checks": True}},
+        {"metrics": {"history": [1]}},
+        {"metrics": {"history": [{"timestamp": "t1", "ok": "false"}]}},
+    ])
+    def test_invalid_records_do_not_hide_valid_devices(self, tmp_path, bad_fields):
+        path = tmp_path / "devices.json"
+        valid = _make_device(name="Trusted", ip="192.0.2.1")
+        valid.record_probe(ok=True, avg_latency_ms=10.0, packet_loss_pct=0.0, timestamp="t1")
+        valid.apply_status(STATE_ONLINE)
+        disabled = {"name": "Disabled", "ip": "router.example", "enabled": False}
+        bad_record = None if bad_fields is None else {"name": "Invalid", "ip": "192.0.2.2", **bad_fields}
+        path.write_text(json.dumps([bad_record, valid.to_dict(), disabled]), encoding="utf-8")
+
+        store = DeviceStore.load(str(path))
+
+        assert [device.name for device in store.all()] == ["Trusted", "Disabled"]
+        assert [device.to_dict() for device in store.enabled()] == [valid.to_dict()]
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            store.save()
+
+    def test_duplicate_persisted_ids_are_rejected(self, tmp_path):
+        path = tmp_path / "devices.json"
+        first = _make_device().to_dict()
+        duplicate = {**first, "name": "Another", "ip": "192.0.2.2"}
+        path.write_text(json.dumps([first, duplicate]), encoding="utf-8")
+
+        store = DeviceStore.load(str(path))
+
+        assert [device.to_dict() for device in store.all()] == [first]
+        with pytest.raises(DeviceStoreError, match="read-only"):
+            store.save()
+
+    @pytest.mark.parametrize("operation", ["save", "add", "update", "remove"])
+    @pytest.mark.parametrize("damaged", [False, True], ids=["write-failure", "damaged-file"])
+    def test_failed_write_preserves_disk_and_memory(self, tmp_path, monkeypatch, operation, damaged):
+        path = tmp_path / "devices.json"
+        before = _make_device().to_dict()
+        records = [before, "bad record"] if damaged else [before]
+        content = json.dumps(records).encode("utf-8")
+        path.write_bytes(content)
+        store = DeviceStore.load(str(path))
+        device = store.get(before["id"])
+
+        def write_failure(*_):
+            assert not damaged, "A damaged original must not be passed to the writer"
+            return False
+
+        monkeypatch.setattr("netwatch.monitoring.store.atomic_write_json", write_failure)
+        operations = {
+            "save": store.save,
+            "add": lambda: store.add(_make_device(name="Switch1", ip="192.0.2.2")),
+            "update": lambda: store.update(device.id, name="Renamed", enabled=False),
+            "remove": lambda: store.remove(device.id),
+        }
+
+        with pytest.raises(DeviceStoreError, match="read-only" if damaged else "Could not write"):
+            operations[operation]()
+
+        assert store.count() == 1
+        assert store.get(device.id) is device
+        assert device.to_dict() == before
+        assert path.read_bytes() == content
 
 
 class TestProbeLogic:
