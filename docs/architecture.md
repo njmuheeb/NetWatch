@@ -35,6 +35,8 @@ variables. The most specific source wins. `.env` accepts the prefixed keys
 from `.env.example` and existing bare keys; a prefixed key wins when both
 appear in the same file. An explicit `--config` that cannot be parsed or
 read fails startup instead of silently using a fallback.
+Consumed numeric settings and directory paths are validated before NetWatch
+creates runtime directories or starts probes.
 
 Relative runtime paths resolve against the source checkout root, or against the
 current working directory for an installed wheel outside the checkout. They
@@ -116,12 +118,17 @@ validate -> resolve hostname to IPv4 or accept literal address
 ```text
 MonitorEngine.run()
     -> run_one_cycle(): ping each enabled device in a worker pool
-    -> record loss, latency, success/failure counts, and status
+    -> measured result: record loss, latency, success/failure counts, and status
+    -> execution error: retain error context without recording a sample
     -> append activity, render the cycle, and save the store
 ```
 
-Uptime is the percentage of successful probes. The persisted device record
-contains counters and a bounded recent history, not a historical database.
+Uptime is successful measured checks divided by all measured checks. An
+execution error changes the displayed status to `PROBE_ERROR`, but does not
+change measured counters, the last measured check, or packet-loss statistics.
+With no measured results, uptime is unavailable. The device record keeps a
+bounded measurement history and the latest probe error separately; earlier
+stored measurements are not inferred or reclassified.
 
 ### Report generation
 ```text
@@ -142,8 +149,10 @@ paths and instructions on what to redact, see [security](security.md).
 Monitoring uses a single `ThreadPoolExecutor` per cycle with a bounded
 number of workers (default 5). Probes can run in parallel, but a cycle must
 finish before the next begins. The `DeviceStore` uses a re-entrant lock for
-state operations and atomically replaces its JSON file. Live report
-diagnostics are sequential.
+state operations and atomically replaces its JSON file. On a local disk,
+NetWatch also locks writes across processes and rejects saves from a stale
+snapshot. Reload or restart after an external inventory change. This is not a
+multi-writer database or distributed lock. Live report diagnostics are sequential.
 
 ## Cross-platform notes
 

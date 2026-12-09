@@ -8,6 +8,7 @@ an entry-level engineer.
 Example rules implemented:
 
 * DNS resolution failed for a hostname            -> DNS problem
+* ICMP probe could not be run                      -> reachability not measured
 * DNS OK but the host does not answer ICMP         -> offline / ICMP blocked / firewall
 * Host answers ICMP but TCP/443 is closed          -> HTTPS service unavailable
 * Latency consistently above thresholds            -> congestion / Wi-Fi / routing quality
@@ -24,6 +25,8 @@ from ..models.results import (
     PORT_CLOSED,
     PORT_OPEN,
     PORT_TIMEOUT,
+    RESULT_ERROR,
+    RESULT_OFFLINE,
     PingResult,
     PortResult,
 )
@@ -82,10 +85,22 @@ def evaluate(context: DiagnosticContext, high_latency_ms: float = 150.0,
         return findings
 
     ping = context.ping
+    if ping is not None and ping.status == RESULT_ERROR:
+        return [Finding(
+            severity=SEVERITY_WARNING,
+            title="ICMP probe could not be completed",
+            detail=f"Reachability was not measured. {ping.error}".rstrip(),
+            suggestions=[
+                "Check that the local ping tool is available and permitted to send ICMP.",
+                "Resolve the probe error and retry before assessing the target's reachability.",
+            ],
+        )]
+
     ping_ok = bool(ping and ping.ok)
+    no_reply = ping is not None and ping.status == RESULT_OFFLINE and ping.sent > 0 and not ping_ok
 
     # Rule 2 - ICMP not answered although DNS is fine.
-    if not context.is_ip and context.dns_resolved is True and not ping_ok:
+    if not context.is_ip and context.dns_resolved is True and no_reply:
         detail = (
             f"{context.target!r} resolves to {context.resolved_addresses}, "
             "but does not answer ICMP echo requests."
@@ -104,15 +119,12 @@ def evaluate(context: DiagnosticContext, high_latency_ms: float = 150.0,
                 ],
             )
         )
-    elif context.is_ip and not ping_ok:
+    elif context.is_ip and no_reply:
         findings.append(
             Finding(
                 severity=SEVERITY_WARNING,
                 title="IP does not answer ping (ICMP)",
-                detail=(
-                    f"{context.target} does not respond to ICMP echo requests."
-                    + (f" Ping error: {ping.error}" if ping and ping.error else "")
-                ),
+                detail=f"{context.target} does not respond to ICMP echo requests.",
                 suggestions=[
                     "Check power/connectivity of the device (cable, Wi-Fi association, VLAN membership).",
                     "ICMP may be blocked by a firewall/ACL - do not assume the host is down.",
@@ -155,7 +167,7 @@ def evaluate(context: DiagnosticContext, high_latency_ms: float = 150.0,
             )
 
     # Rule 4 - Packet loss detected.
-    if ping and ping_ok and ping.packet_loss_pct > 0:
+    if ping and ping_ok and ping.packet_loss_pct is not None and ping.packet_loss_pct > 0:
         findings.append(
             Finding(
                 severity=SEVERITY_WARNING,

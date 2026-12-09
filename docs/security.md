@@ -20,15 +20,17 @@ gateways or DNS servers or select a route to a public endpoint. A report with
 
 ## Application safeguards
 
-- Target validation accepts IPv4 addresses or hostnames, not URLs, CIDR blocks,
-  or command strings. TCP port values are restricted to `1..65535`.
+- Target validation accepts canonical IPv4 addresses or hostnames, not URLs,
+  CIDR blocks, or command strings. Malformed numeric addresses are rejected
+  instead of sent to the resolver. TCP port values are restricted to `1..65535`.
 - NetWatch invokes the system `ping` with an argument list, not through a
   shell. The ping helper caps request counts; monitoring uses a bounded worker
   pool, and TCP connects and banner reads have timeouts.
 - Device and report filenames are single components. Configurable directory
   roots are intentional; point them only at directories you control.
 - Device JSON is replaced atomically. Damaged inventories are not overwritten
-  and a failed CRUD write is reported rather than advertised as saved.
+  and a failed CRUD write is reported rather than advertised as saved. A local
+  write lock and revision check protect against stale NetWatch writers.
 - HTML escapes displayed report values. XLSX stores leading `=` strings as
   text; CSV prefixes spreadsheet-like or control-leading text cells with an
   apostrophe. JSON retains the original value. These safeguards do not
@@ -43,13 +45,15 @@ gateways or DNS servers or select a route to a public endpoint. A report with
 | --- | --- |
 | `data/devices.json` | Device names, targets, IDs, descriptions, and monitoring history |
 | `logs/netwatch.log`, `logs/netwatch_activity.csv` | Target names or addresses, operation results, errors, and local paths |
-| `reports/netwatch_report_*` | Host and interface inventory, device details, measurements, and sometimes service banners |
+| `reports/netwatch_report_*` | Host and interface inventory, device details, measurements, probe errors, and sometimes service banners |
 | Pytest temporary directories | Device and report fixtures; the suite uses synthetic inventory |
 
 Git ignores default runtime paths, `.env` variants, and the root
 `netwatch.json`. It cannot cover arbitrary custom output directories, already
 tracked files, pasted output, or screenshots. Use private paths for a demo with
 `NETWATCH_DATA_DIR`, `NETWATCH_LOG_DIR`, and `NETWATCH_REPORT_DIR`.
+The activity CSV is an internal journal, not a spreadsheet report. Do not
+treat its unredacted cells as safe public data.
 
 ## Known limits
 
@@ -58,6 +62,9 @@ Reports are independent files, not an atomic bundle; a failed export may leave
 partial output. A port check does not authenticate a service. An operator must
 vet targets, protect runtime directories and exports, and check findings before
 taking action. This is a source and publication review, not a penetration test.
+The Python 3.8 CI job is an isolated compatibility check. Some fixed versions
+of its development tools require newer Python; use a maintained interpreter
+and current tooling for regular development.
 
 ## Publishing checklist
 

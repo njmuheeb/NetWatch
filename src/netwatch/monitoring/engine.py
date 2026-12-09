@@ -18,8 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, List, Optional
 
 from ..core.activity import ActivityLog
-from ..models.device import STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN, STATE_WARNING, Device
-from ..models.results import PingResult
+from ..models.device import Device
+from ..models.results import RESULT_ERROR, PingResult
 from ..network.ping import ping
 from .store import DeviceStore
 
@@ -37,22 +37,30 @@ def apply_ping_result(
     loss_warn_pct: float = 20.0,
     activity: Optional[ActivityLog] = None,
 ) -> None:
-    """Update a device's metrics/status from an already-completed ping result."""
+    """Apply one measured result or record a probe error separately."""
     now = _iso_now()
-    device.record_probe(
-        ok=result.ok,
-        avg_latency_ms=result.avg_ms,
-        packet_loss_pct=result.packet_loss_pct if result.ok else (100.0 if not result.ok else 0.0),
-        timestamp=now,
-    )
-    device.apply_status(device.derive_status(latency_warn_ms, loss_warn_pct))
-    if activity is not None:
-        activity.record(
-            device=device.name,
-            operation="ping",
-            result=str(device.last_status).upper(),
-            error=result.error if not result.ok else "",
+    if result.status == RESULT_ERROR:
+        detail = result.error or "Probe could not be completed"
+        device.record_probe_error(detail=detail, timestamp=now)
+    else:
+        device.record_probe(
+            ok=result.ok,
+            avg_latency_ms=result.avg_ms,
+            packet_loss_pct=result.packet_loss_pct if result.ok else 100.0,
+            timestamp=now,
         )
+        device.apply_status(device.derive_status(latency_warn_ms, loss_warn_pct))
+        detail = "" if result.ok else result.error
+    if activity is not None:
+        try:
+            activity.record(
+                device=device.name,
+                operation="ping",
+                result=device.last_status.upper(),
+                error=detail,
+            )
+        except Exception:  # Activity logging must not invalidate a completed result.
+            logger.exception("Could not record ping activity for %s", device.name)
 
 
 def probe_device(
@@ -65,8 +73,8 @@ def probe_device(
 ) -> PingResult:
     """Run one probe of ``device`` and update its metrics/status.
 
-    Returns the raw ping result. Never raises - network and subprocess
-    errors are recorded on the device as failures.
+    Returns the raw ping result. Execution errors reported by ping are
+    recorded separately from measured results.
     """
     result = ping(device.ip, count=ping_count, executor=executor)
     apply_ping_result(device, result, latency_warn_ms, loss_warn_pct, activity=activity)
@@ -112,13 +120,7 @@ class MonitorEngine:
         self.last_cycle_results: List[PingResult] = []
 
     def _probe(self, device: Device) -> PingResult:
-        return probe_device(
-            device,
-            self.ping_count,
-            self.latency_warn_ms,
-            self.loss_warn_pct,
-            activity=self.activity,
-        )
+        return ping(device.ip, count=self.ping_count)
 
     def run_one_cycle(self) -> List[PingResult]:
         """Probe every enabled device once and return the results."""
@@ -134,18 +136,17 @@ class MonitorEngine:
                 device = futures[future]
                 try:
                     result = future.result()
-                    results.append(result)
-                except Exception as exc:  # defensive: a worker must never break a cycle
+                except Exception as exc:  # A worker failure is not a measured result.
                     logger.exception("Unexpected failure probing %s", device.ip)
-                    now = _iso_now()
-                    device.total_checks += 1
-                    device.failed_checks += 1
-                    device.consecutive_failures += 1
-                    device.last_failure = now
-                    device.last_check = now
-                    device.apply_status(STATE_OFFLINE)
-                    if self.activity is not None:
-                        self.activity.record(device.name, "ping", "ERROR", str(exc))
+                    result = PingResult(
+                        target=device.ip,
+                        status=RESULT_ERROR,
+                        error=str(exc) or type(exc).__name__,
+                    )
+                apply_ping_result(
+                    device, result, self.latency_warn_ms, self.loss_warn_pct, activity=self.activity
+                )
+                results.append(result)
         self.last_cycle_results = results
         return results
 

@@ -5,12 +5,13 @@ and local inventory are tested with synthetic data and mock runners.
 """
 
 import socket
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from netwatch.models.results import PortResult
+from netwatch.models.results import RESULT_ERROR, RESULT_OFFLINE, RESULT_WARNING, PortResult
 from netwatch.network import dns_utils, info, ping as ping_module, ports, validators
 from netwatch.network.info import (
     compute_ipv4_details,
@@ -42,8 +43,10 @@ class TestValidators:
 
     def test_valid_hostnames(self):
         for host in ("localhost", "router", "core-switch-01", "www.example.com",
-                     "mail.server.local", "HOST-2.Example.COM"):
+                     "mail.server.local", "HOST-2.Example.COM", "router.",
+                     "  4.01.ops.example.\t", "router.23", "edge.0x1.test"):
             assert validators.validate_hostname(host), host
+            assert validators.classify_target(host) == "hostname", host
 
     def test_invalid_hostnames(self):
         for host in ("-bad.com", "bad-.com", "has space.com", "under_score.local",
@@ -51,20 +54,29 @@ class TestValidators:
             assert not validators.validate_hostname(host), host
 
     def test_classify_target(self):
-        assert validators.classify_target("10.0.0.1") == "ipv4"
+        assert validators.classify_target(" \t10.0.0.1 ") == "ipv4"
         assert validators.classify_target("example.com") == "hostname"
         assert validators.classify_target("not a target") == "invalid"
         assert validators.classify_target("") == "invalid"
+
+    @pytest.mark.parametrize("target", [
+        "192.0.2", "192.0.2.1.4", "192.0.2.256", "192.0.02.1", "192.0.2.01",
+        "192..2.1", "192.0.2.1.", "192.0.2.1..", "127", "0x7f.0.0.1",
+    ])
+    def test_malformed_ipv4_is_not_a_hostname(self, target):
+        assert not validators.validate_ipv4(target)
+        assert not validators.validate_hostname(target)
+        assert validators.classify_target(target) == "invalid"
 
     def test_validate_target_rejects_dangerous_input(self):
         # URLs, paths, CIDR blocks, command separators and metacharacters must
         # never be accepted (they are never passed to a shell, but rejecting
         # them early keeps the toolkit honest and safe).
-        # Note: "10.0.0.1-10.0.0.5" is intentionally NOT here - it is a
-        # syntactically valid hostname (dashes are legal) and simply fails DNS.
         for bad in ("http://example.com", "example.com/path", "10.0.0.0/24",
                     "& whoami", "ping 8.8.8.8", "x; rm -rf /", "192.168.1.1;ls",
-                    "10.0.0.1..10.0.0.5", "evil..com"):
+                    "10.0.0.1..10.0.0.5", "evil..com", "router.test..",
+                    "10.0.0.1-10.0.0.5", "10.0.0.1-5", "::1", "router.test:443",
+                    "router.test|invalid", "router.\ntest", "router.\x00test", "router.\u202etest"):
             ok, _ = validators.validate_target(bad)
             assert not ok, bad
 
@@ -144,6 +156,22 @@ PING example.com (93.184.216.34) 56(84) bytes of data.
 rtt min/avg/max/mdev = 10.800/11.000/11.200/0.200 ms
 """
 
+LINUX_OFFLINE = """\
+PING 192.0.2.99 (192.0.2.99) 56(84) bytes of data.
+
+--- 192.0.2.99 ping statistics ---
+4 packets transmitted, 0 received, 100% packet loss, time 3063ms
+"""
+
+LINUX_UNREACHABLE = """\
+PING 192.0.2.99 (192.0.2.99) 56(84) bytes of data.
+From 192.0.2.1 icmp_seq=1 Destination Host Unreachable
+From 192.0.2.1 icmp_seq=2 Destination Host Unreachable
+
+--- 192.0.2.99 ping statistics ---
+2 packets transmitted, 0 received, +2 errors, 100% packet loss, time 1001ms
+"""
+
 
 class TestPingParser:
     def test_windows_online(self):
@@ -181,13 +209,21 @@ class TestPingParser:
         assert parsed.avg_ms == pytest.approx(11.0, abs=0.01)
         assert parsed.min_ms == pytest.approx(10.8, abs=0.01)
 
-    def test_empty_output(self):
-        assert parse_ping_output("", platform_hint="win") is None
+    @pytest.mark.parametrize("output", ["", "Unknown output", "Benchmark time=1.2ms", "icmp_seq=1"])
+    def test_unrecognized_output_does_not_provide_measurements(self, output):
+        assert parse_ping_output(output, platform_hint="win") is None
+
+    def test_fallback_counts_one_posix_reply_once(self):
+        parsed = parse_ping_output(
+            "64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=1.2 ms", platform_hint="posix",
+        )
+        assert parsed is not None
+        assert (parsed.sent, parsed.received, parsed.loss_pct, parsed.avg_ms) == (1, 1, 0.0, 1.2)
 
 
 class TestPingFunction:
-    def _run(self, stdout, returncode=0):
-        proc = SimpleNamespace(returncode=returncode, stdout=stdout)
+    def _run(self, stdout, returncode=0, stderr=""):
+        proc = SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
         return lambda command: proc
 
     @pytest.mark.parametrize("windows, output, count, avg, flags", [
@@ -204,28 +240,72 @@ class TestPingFunction:
         assert result.avg_ms == avg
         executor.assert_called_once_with(["ping", *flags, "192.168.1.1"])
 
-    def test_ping_offline(self, monkeypatch):
-        monkeypatch.setattr(ping_module, "_WINDOWS", True)
-        result = ping("10.0.0.99", executor=self._run(WIN_OFFLINE, returncode=1))
+    @pytest.mark.parametrize("windows, output, returncode, sent", [
+        (True, WIN_OFFLINE, 1, 4),
+        (True, WIN_UNREACHABLE, 0, 4),
+        (False, LINUX_OFFLINE, 1, 4),
+        (False, LINUX_UNREACHABLE, 1, 2),
+    ])
+    def test_ping_offline(self, monkeypatch, windows, output, returncode, sent):
+        monkeypatch.setattr(ping_module, "_WINDOWS", windows)
+        result = ping("192.0.2.99", count=sent, executor=self._run(output, returncode))
         assert not result.ok
-        assert result.status == "OFFLINE"
-        assert result.received == 0
-        assert result.packet_loss_pct == 100.0
+        assert (result.status, result.sent, result.received, result.packet_loss_pct) == (
+            RESULT_OFFLINE, sent, 0, 100.0,
+        )
 
-    def test_ping_tool_missing(self):
-        def raise_missing(command):
-            raise FileNotFoundError("ping")
+    @pytest.mark.parametrize("nonreply, summary", [
+        ("Request timed out.", "Received = 2, Lost = 2 (50% loss)"),
+        ("Reply from 192.0.2.1: Destination host unreachable.", "Received = 4, Lost = 0 (0% loss)"),
+    ])
+    def test_windows_mixed_nonreply_keeps_real_submillisecond_replies(self, monkeypatch, nonreply, summary):
+        monkeypatch.setattr(ping_module, "_WINDOWS", True)
+        output = WIN_PARTIAL.replace("time=5ms", "time<1ms").replace("time=6ms", "time<1ms")
+        output = output.replace("Request timed out.", nonreply).replace("Received = 2, Lost = 2 (50% loss)", summary)
+        output = output.replace("Minimum = 5ms, Maximum = 6ms, Average = 5ms", "Minimum = 0ms, Maximum = 0ms, Average = 0ms")
+        result = ping("10.0.0.9", executor=self._run(output))
+        assert (result.status, result.sent, result.received, result.packet_loss_pct) == (RESULT_WARNING, 4, 2, 50.0)
+        assert result.latencies_ms == [1.0, 1.0]
 
-        result = ping("10.0.0.1", executor=raise_missing)
-        assert result.status == "ERROR"
-        assert "not found" in result.error
+    @pytest.mark.parametrize("failure, expected", [
+        (FileNotFoundError("ping"), "not found"),
+        (PermissionError("ping"), "permission denied"),
+        (OSError("could not start"), "could not run ping"),
+        (RuntimeError("runner failed"), "could not run ping"),
+        (subprocess.TimeoutExpired(["ping"], 60, output=WIN_ONLINE), "timed out before completion"),
+    ])
+    def test_ping_process_failures_are_not_measurements(self, failure, expected):
+        result = ping("10.0.0.1", executor=Mock(side_effect=failure))
+        assert (result.status, result.sent, result.received, result.packet_loss_pct) == (RESULT_ERROR, 0, 0, None)
+        assert result.avg_ms is None and result.latencies_ms == []
+        assert expected in result.error
 
-    @pytest.mark.parametrize("target", ["", "not a hostname", "-invalid"])
+    @pytest.mark.parametrize("windows, stdout, returncode, stderr, expected", [
+        (True, WIN_OFFLINE.replace("Request timed out.", "General failure."), 1, "", "local transmit"),
+        (True, WIN_ONLINE, 0, "PING: transmit failed. Error code 1231.", "local transmit"),
+        (True, "Ping request could not find host absent.test.", 1, "", "resolve the target"),
+        (False, LINUX_OFFLINE, 1, "ping: sendmsg: Network is unreachable", "local transmit"),
+        (False, LINUX_OFFLINE, 1, "connect: Network is unreachable", "local transmit"),
+        (False, LINUX_OFFLINE, 2, "", "exit code 2"),
+        (False, LINUX_ONLINE, -9, "", "exit code -9"),
+        (False, LINUX_ONLINE, None, "", "process exit status"),
+        (False, "Unrecognized text time=1ms", 0, "", "usable ICMP measurement"),
+        (False, "Unrecognized text", 1, "", "usable ICMP measurement"),
+        (True, "", 0, "", "usable ICMP measurement"),
+    ])
+    def test_ping_output_without_reliable_measurements(self, monkeypatch, windows, stdout, returncode, stderr, expected):
+        monkeypatch.setattr(ping_module, "_WINDOWS", windows)
+        result = ping("192.0.2.99", executor=self._run(stdout, returncode, stderr))
+        assert not result.ok
+        assert (result.status, result.sent, result.received, result.packet_loss_pct) == (RESULT_ERROR, 0, 0, None)
+        assert result.avg_ms is None and result.latencies_ms == []
+        assert expected in result.error
+
+    @pytest.mark.parametrize("target", ["", "not a hostname", "-invalid", "192.0.2.01", "router.test.."])
     def test_invalid_target_does_not_launch_ping(self, target):
         executor = Mock(side_effect=AssertionError("unexpected ping invocation"))
         result = ping(target, executor=executor)
-        assert result.status == "ERROR"
-        assert result.sent == 0
+        assert (result.status, result.sent, result.received, result.packet_loss_pct) == (RESULT_ERROR, 0, 0, None)
         assert "valid IPv4 address or hostname" in result.error
         executor.assert_not_called()
 
@@ -239,12 +319,15 @@ class TestDns:
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.42", 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.42", 0)),  # duplicate
         ]
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: infos)
+        resolver = Mock(return_value=infos)
+        monkeypatch.setattr(socket, "getaddrinfo", resolver)
         set_timeout = Mock(side_effect=AssertionError("DNS must not change the default socket timeout"))
         monkeypatch.setattr(socket, "setdefaulttimeout", set_timeout)
-        result = dns_utils.resolve_hostname("example.com")
+        result = dns_utils.resolve_hostname(" \tCore.42.example. ")
         assert result.resolved
         assert result.addresses == ["192.0.2.42"]
+        assert result.target == "Core.42.example."
+        resolver.assert_called_once_with("Core.42.example.", None, socket.AF_INET, socket.SOCK_STREAM)
         set_timeout.assert_not_called()
 
     def test_resolve_hostname_failure(self, monkeypatch):
@@ -256,14 +339,25 @@ class TestDns:
         assert not result.resolved
         assert "resolved" in result.error.lower()
 
-    def test_resolve_to_ip_passthrough(self, monkeypatch):
+    @pytest.mark.parametrize("resolve", [dns_utils.resolve_to_ip, dns_utils.resolve_hostname])
+    def test_ipv4_passthrough(self, monkeypatch, resolve):
         def fail(*a, **k):
             raise AssertionError("IP literals must not hit the resolver")
 
         monkeypatch.setattr(socket, "getaddrinfo", fail)
-        result = dns_utils.resolve_to_ip("192.168.1.1")
+        result = resolve(" 192.168.1.1 \t")
         assert result.resolved
         assert result.addresses == ["192.168.1.1"]
+
+    @pytest.mark.parametrize("resolve", [dns_utils.resolve_to_ip, dns_utils.resolve_hostname])
+    def test_invalid_targets_never_hit_resolver(self, monkeypatch, resolve):
+        resolver = Mock(side_effect=AssertionError("unexpected DNS query"))
+        monkeypatch.setattr(socket, "getaddrinfo", resolver)
+        for target in ("192.0.2.01", "192.0.2", "192.0.2.256", "router.test..", "router.\x00test", "node|invalid", None):
+            result = resolve(target)
+            assert not result.resolved and result.addresses == [], target
+            assert "valid IPv4 address or hostname" in result.error, target
+        resolver.assert_not_called()
 
     def test_reverse_lookup_failure_is_none(self, monkeypatch):
         def fail(*a, **k):
@@ -276,7 +370,10 @@ class TestDns:
         monkeypatch.setattr(socket, "gethostbyaddr", lambda *a, **k: ("router.local", [], []))
         assert dns_utils.reverse_lookup("192.168.1.1") == "router.local"
 
-    @pytest.mark.parametrize("address", ["127.0.0.1", " 127.22.33.44 ", "::1", "::ffff:127.0.0.1", "host.test"])
+    @pytest.mark.parametrize("address", [
+        "127.0.0.1", " 127.22.33.44 ", "::1", "::ffff:127.0.0.1", "host.test",
+        "192.0.2.01", "fe80::1%invalid|scope",
+    ])
     def test_reverse_lookup_skips_loopback_and_non_literals(self, monkeypatch, address):
         resolver = Mock(side_effect=AssertionError("unexpected reverse resolution"))
         monkeypatch.setattr(socket, "gethostbyaddr", resolver)
@@ -316,7 +413,7 @@ class TestPorts:
     def test_open_port(self, monkeypatch):
         sock = self._FakeSocket()
         monkeypatch.setattr(socket, "socket", Mock(return_value=sock))
-        result = ports.check_port("127.0.0.1", 8080, timeout_sec=2)
+        result = ports.check_port(" 127.0.0.1 \t", 8080, timeout_sec=2)
         assert result.status == "open"
         assert sock.connect_address == ("127.0.0.1", 8080)
 
@@ -350,9 +447,19 @@ class TestPorts:
         refused = OSError(socket.errno.ECONNREFUSED, "Connection refused")
         sockets = [self._FakeSocket(), self._FakeSocket(connect_error=refused)]
         monkeypatch.setattr(socket, "socket", Mock(side_effect=sockets))
-        results = ports.check_ports("127.0.0.1", [8080, 443], timeout_sec=2)
+        results = ports.check_ports(" 127.0.0.1 ", [8080, 443], timeout_sec=2)
         assert [(result.port, result.status) for result in results] == [(8080, "open"), (443, "closed")]
         assert [sock.connect_address for sock in sockets] == [("127.0.0.1", 8080), ("127.0.0.1", 443)]
+
+    @pytest.mark.parametrize("target", ["192.0.2.01", "192.0.2", "router.test..", "router.\x00test"])
+    def test_invalid_target_never_connects(self, monkeypatch, target):
+        connect = Mock(side_effect=AssertionError("unexpected TCP probe"))
+        monkeypatch.setattr(ports, "_connect", connect)
+        result = ports.check_port(target, 443)
+        assert result.service == "invalid"
+        assert "valid IPv4 address or hostname" in result.detail
+        assert ports.check_ports(target, [443]) == []
+        connect.assert_not_called()
 
     @pytest.mark.parametrize("port_list", [[], [443, 0], [True], ["443"], [65536]])
     def test_invalid_api_port_list_probes_nothing(self, monkeypatch, port_list):

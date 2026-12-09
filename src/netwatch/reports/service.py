@@ -24,7 +24,9 @@ from typing import Any, Callable, Dict, List, Optional
 from .. import __version__
 from ..config.app_config import AppConfig
 from ..core.activity import ActivityLog
-from ..models.results import STATE_ONLINE, STATE_OFFLINE, STATE_UNKNOWN, STATE_WARNING
+from ..models.results import (
+    RESULT_ERROR, STATE_OFFLINE, STATE_ONLINE, STATE_PROBE_ERROR, STATE_UNKNOWN, STATE_WARNING, PingResult,
+)
 from ..monitoring.engine import apply_ping_result
 from ..monitoring.store import DeviceStore
 from ..network.info import NetInfo, collect_network_info
@@ -37,7 +39,7 @@ DEVICE_FIELDS = [
     "name", "ip", "device_type", "description", "enabled", "status",
     "uptime_pct", "last_latency_ms", "avg_latency_ms", "last_packet_loss_pct",
     "total_checks", "success_checks", "failed_checks", "consecutive_failures",
-    "last_success", "last_failure", "last_check",
+    "last_success", "last_failure", "last_check", "last_probe_error", "last_probe_error_at",
 ]
 CONNECTIVITY_FIELDS = [
     "host", "target", "resolved_ip", "status", "sent", "received",
@@ -101,6 +103,8 @@ def _device_row(device) -> Dict[str, Any]:
         "last_success": device.last_success,
         "last_failure": device.last_failure,
         "last_check": device.last_check,
+        "last_probe_error": device.last_probe_error,
+        "last_probe_error_at": device.last_probe_error_at,
     }
 
 
@@ -140,25 +144,23 @@ def build_report_data(
 
         if outcome is not None:
             context = outcome.get("context")
-            ping_result = context.ping if context is not None else None
-            latency_warn = float(config.get("monitoring", "latency_warn_ms", default=150.0))
-            loss_warn = float(config.get("monitoring", "packet_loss_warn_pct", default=20.0))
-            if ping_result is not None:
-                apply_ping_result(device, ping_result, latency_warn, loss_warn)
-            elif context is not None and context.dns_resolved is False:
-                # Hostname that failed DNS -> treat as unreachable/offline.
-                from ..models.results import PingResult
+            if context is not None:
+                ping_result = context.ping
+                if ping_result is None and context.dns_resolved is False:
+                    # Disrupted before the ICMP stage: there was no loss measurement.
+                    detail = f": {context.dns_error}" if context.dns_error else ""
+                    ping_result = PingResult(
+                        target=device.ip, packet_loss_pct=None, status=RESULT_ERROR,
+                        error=f"DNS resolution failed{detail}",
+                    )
+                if ping_result is not None:
+                    latency_warn = float(config.get("monitoring", "latency_warn_ms", default=150.0))
+                    loss_warn = float(config.get("monitoring", "packet_loss_warn_pct", default=20.0))
+                    apply_ping_result(device, ping_result, latency_warn, loss_warn)
+                    resolved_ip = context.resolved_addresses[0] if context.resolved_addresses else None
+                    connectivity.append(_connectivity_row(device, ping_result, resolved_ip))
 
-                failed = PingResult(
-                    target=device.ip, sent=0, received=0, packet_loss_pct=100.0,
-                    status="OFFLINE", error=context.dns_error,
-                )
-                apply_ping_result(device, failed, latency_warn, loss_warn)
-
-            for entry in _connectivity_entries(outcome, device):
-                connectivity.append(entry)
-            for entry in _port_entries(outcome, device):
-                ports.append(entry)
+            ports.extend(_port_entries(outcome, device))
             for finding in outcome.get("findings", []):
                 row = finding.to_dict()
                 row["target"] = device.name
@@ -188,6 +190,7 @@ def build_report_data(
             "offline": counts[STATE_OFFLINE],
             "warning": counts[STATE_WARNING],
             "unknown": counts[STATE_UNKNOWN],
+            "probe_error": counts[STATE_PROBE_ERROR],
             "avg_latency_ms": avg_latency,
         },
         "devices": devices,
@@ -198,34 +201,29 @@ def build_report_data(
 
 
 def _state_counts(device_rows: List[Dict[str, Any]]) -> Dict[str, int]:
-    counts = {STATE_ONLINE: 0, STATE_OFFLINE: 0, STATE_WARNING: 0, STATE_UNKNOWN: 0}
+    counts = dict.fromkeys((STATE_ONLINE, STATE_OFFLINE, STATE_WARNING, STATE_UNKNOWN, STATE_PROBE_ERROR), 0)
     for row in device_rows:
         state = row.get("status")
         counts[state if state in counts else STATE_UNKNOWN] += 1
     return counts
 
 
-def _connectivity_entries(outcome: Dict[str, Any], device) -> List[Dict[str, Any]]:
-    context = outcome.get("context")
-    if context is None or context.ping is None:
-        return []
-    ping = context.ping
-    return [
-        {
-            "host": device.name,
-            "target": device.ip,
-            "resolved_ip": context.resolved_addresses[0] if context.resolved_addresses else None,
-            "status": ping.status,
-            "sent": ping.sent,
-            "received": ping.received,
-            "packet_loss_pct": round(ping.packet_loss_pct, 2),
-            "min_ms": _fmt(ping.min_ms),
-            "avg_ms": _fmt(ping.avg_ms),
-            "max_ms": _fmt(ping.max_ms),
-            "error": ping.error,
-            "checked_at": _iso_now(),
-        }
-    ]
+def _connectivity_row(device, ping: PingResult, resolved_ip: Optional[str]) -> Dict[str, Any]:
+    error_at = device.last_probe_error_at if ping.status == RESULT_ERROR else None
+    return {
+        "host": device.name,
+        "target": device.ip,
+        "resolved_ip": resolved_ip,
+        "status": ping.status,
+        "sent": ping.sent,
+        "received": ping.received,
+        "packet_loss_pct": _fmt(ping.packet_loss_pct),
+        "min_ms": _fmt(ping.min_ms),
+        "avg_ms": _fmt(ping.avg_ms),
+        "max_ms": _fmt(ping.max_ms),
+        "error": ping.error,
+        "checked_at": error_at or _iso_now(),
+    }
 
 
 def _port_entries(outcome: Dict[str, Any], device) -> List[Dict[str, Any]]:

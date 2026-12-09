@@ -1,5 +1,7 @@
 """Unit tests for the rule-based troubleshooting engine."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from netwatch.models.finding import SEVERITY_CRITICAL, SEVERITY_INFO, SEVERITY_WARNING
@@ -7,9 +9,12 @@ from netwatch.models.results import (
     PORT_CLOSED,
     PORT_OPEN,
     PORT_TIMEOUT,
+    RESULT_ERROR,
+    RESULT_OFFLINE,
     PingResult,
     PortResult,
 )
+from netwatch.troubleshooting import assistant
 from netwatch.troubleshooting.engine import DiagnosticContext, evaluate
 
 
@@ -58,6 +63,23 @@ class TestEvaluate:
         )
         findings = evaluate(context)
         assert any("does not answer ping" in f.title for f in findings)
+
+    @pytest.mark.parametrize("is_ip", [True, False])
+    def test_local_ping_failure_is_not_a_nonreply(self, is_ip):
+        target = "192.0.2.5" if is_ip else "server.test"
+        context = DiagnosticContext(
+            target=target, is_ip=is_ip, dns_resolved=True,
+            resolved_addresses=["192.0.2.5"],
+            ping=PingResult(target=target, status=RESULT_ERROR, error="ping tool not found"),
+        )
+        findings = evaluate(context)
+        assert _titles(findings) == ["ICMP probe could not be completed"]
+        assert _severities(findings) == [SEVERITY_WARNING]
+        assert "Reachability was not measured" in findings[0].detail
+        assert "ping tool not found" in findings[0].detail
+
+    def test_no_icmp_observation_does_not_imply_nonreply(self):
+        assert evaluate(DiagnosticContext(target="192.0.2.5", is_ip=True)) == []
 
     def test_high_latency_warning(self):
         context = DiagnosticContext(
@@ -129,8 +151,6 @@ class TestEvaluate:
 
 class TestAssistantWithMocks:
     def test_run_troubleshooting_hostname(self, monkeypatch):
-        from netwatch.troubleshooting import assistant
-
         monkeypatch.setattr(assistant.dns_utils, "resolve_hostname",
                             lambda host, timeout_sec=3.0: type("D", (), {
                                 "resolved": True, "error": "",
@@ -151,13 +171,56 @@ class TestAssistantWithMocks:
         assert any(f.severity == SEVERITY_WARNING for f in outcome["findings"])
 
     def test_run_troubleshooting_dns_failure(self, monkeypatch):
-        from netwatch.troubleshooting import assistant
-
         monkeypatch.setattr(assistant.dns_utils, "resolve_hostname",
                             lambda host, timeout_sec=3.0: type("D", (), {
                                 "resolved": False, "error": "NXDOMAIN",
                                 "addresses": [],
                             })())
+        probe = Mock(side_effect=AssertionError("unexpected probe after DNS failure"))
+        monkeypatch.setattr(assistant.ping_module, "ping", probe)
+        monkeypatch.setattr(assistant.port_module, "check_ports", probe)
         outcome = assistant.run_troubleshooting("bad-host.invalid")
         assert outcome["findings"][0].severity == SEVERITY_CRITICAL
         assert outcome["context"].ping is None  # ping skipped after DNS failure
+        probe.assert_not_called()
+
+    @pytest.mark.parametrize("status, title, activity_label", [
+        (RESULT_ERROR, "ICMP probe could not be completed", "PROBE_ERROR"),
+        (RESULT_OFFLINE, "IP does not answer ping (ICMP)", "OFFLINE"),
+    ])
+    def test_no_echo_reply_skips_tcp_and_records_the_right_outcome(self, monkeypatch, status, title, activity_label):
+        reverse = Mock(return_value=None)
+        monkeypatch.setattr(assistant.dns_utils, "reverse_lookup", reverse)
+        result = (
+            PingResult(target="192.0.2.5", status=status, error="ping tool not found")
+            if status == RESULT_ERROR else _ping(ok=False)
+        )
+        ping = Mock(return_value=result)
+        monkeypatch.setattr(assistant.ping_module, "ping", ping)
+        tcp = Mock(side_effect=AssertionError("unexpected TCP follow-up"))
+        monkeypatch.setattr(assistant.port_module, "check_ports", tcp)
+        activity = Mock()
+
+        outcome = assistant.run_troubleshooting(" 192.0.2.5 \t", activity=activity, extra_ports=[8080])
+
+        assert _titles(outcome["findings"]) == [title]
+        assert outcome["context"].port_results == []
+        reverse.assert_called_once_with("192.0.2.5", timeout_sec=3.0)
+        ping.assert_called_once_with("192.0.2.5", count=3, timeout_ms=2000)
+        activity.record.assert_called_once_with("192.0.2.5", "ping", activity_label, result.error)
+        tcp.assert_not_called()
+
+    @pytest.mark.parametrize("target", ["192.0.2.01", "router.test..", "router.\x00test"])
+    def test_invalid_target_does_not_reach_dns_or_probes(self, monkeypatch, target):
+        probe = Mock(side_effect=AssertionError("unexpected network call"))
+        monkeypatch.setattr(assistant.dns_utils, "resolve_hostname", probe)
+        monkeypatch.setattr(assistant.dns_utils, "reverse_lookup", probe)
+        monkeypatch.setattr(assistant.ping_module, "ping", probe)
+        monkeypatch.setattr(assistant.port_module, "check_ports", probe)
+
+        outcome = assistant.run_troubleshooting(target)
+
+        assert _titles(outcome["findings"]) == ["Invalid target"]
+        assert outcome["context"].ping is None
+        assert "valid IPv4 address or hostname" in outcome["findings"][0].detail
+        probe.assert_not_called()

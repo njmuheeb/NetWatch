@@ -17,7 +17,7 @@ the operator's personal workspace.
 | [06. Monitoring results](screenshots/06-monitoring-results.png) | `python -m netwatch --monitor-cycles 2`: two successful cycles for `Local Computer` at `127.0.0.1`. |
 | [07. HTML report overview](screenshots/07-report-overview.png) | `python -m netwatch --report`: live HTML snapshot with one online device. The live report check is the third check shown in the device row. |
 | [08. HTML network details](screenshots/08-report-network-details.png) | Crop of the report's network and interface sections after redaction. |
-| [09. Test results](screenshots/09-test-results.png) | Full `python -m pytest` suite on Windows: 237 passed. |
+| [09. Test results](screenshots/09-test-results.png) | Full `python -m pytest` suite on Windows: 348 passed. |
 | [10. Project structure](screenshots/10-project-structure.png) | VS Code Explorer showing packages, tests, and CI, with the result models open. |
 
 ## Scope and privacy

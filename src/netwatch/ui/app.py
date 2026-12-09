@@ -17,12 +17,14 @@ from ..config.app_config import AppConfig
 from ..config.defaults import SERVICES
 from ..core.activity import ActivityLog
 from ..models.device import DEVICE_TYPES, Device
-from ..models.results import RESULT_ERROR, PingResult
+from ..models.results import RESULT_ERROR, STATE_PROBE_ERROR, PingResult
 from ..monitoring.engine import MonitorEngine, probe_device
 from ..monitoring.store import DeviceStore
 from ..network import dns_utils, info, ports, validators
 from ..reports.service import generate_report
-from .console import ask, ask_yes_no, colored_status, hline, style
+from .console import (
+    ask, ask_yes_no, colored_status, format_latency_ms, format_percent, format_probe_error, hline, style,
+)
 from .console import _CYAN, _GREEN, _RED, _YELLOW  # noqa: PLC2701 (shared ANSI palette)
 from .dashboard import print_dashboard
 
@@ -170,7 +172,7 @@ class NetWatchApp:
             if run_more:
                 self._print_troubleshooting(target)
 
-    def _run_ping_report(self, target: str, count: int = 4) -> None:
+    def _run_ping_report(self, target: str, count: int = 4) -> Optional[PingResult]:
         kind = validators.classify_target(target)
         print(f"\n  Target : {style(target, bold=True)}  ({kind})")
         # DNS stage
@@ -178,7 +180,7 @@ class NetWatchApp:
         if not dns.resolved:
             print(style(f"  DNS resolution FAILED - {dns.error}", _RED))
             self.activity.record(target, "dns-resolve", "FAIL", dns.error)
-            return
+            return None
         print(f"  DNS    : {', '.join(dns.addresses)}")
         self.activity.record(target, "dns-resolve", "OK", "")
 
@@ -193,13 +195,9 @@ class NetWatchApp:
         # Ping stage.
         print(f"  Pinging {probe_ip} with {count} requests...\n")
         result = _safe_ping(probe_ip, count=count)
-        self.activity.record(target, "ping", result.status, result.error)
-
-        # Status line ONLINE / OFFLINE / WARNING.
-        status = result.status
-        print(f"  Result : {colored_status(status)}")
-        if result.error and not result.ok:
-            print(style(f"  Detail : {result.error}", _YELLOW))
+        activity_status = STATE_PROBE_ERROR.upper() if result.status == RESULT_ERROR else result.status
+        self.activity.record(target, "ping", activity_status, result.error)
+        print(f"  Result : {colored_status(result.status)}")
         _print_ping_metrics(result)
         return result
 
@@ -289,12 +287,13 @@ class NetWatchApp:
             print(f"  Resolves to : {', '.join(context.resolved_addresses)}")
         if context.reverse_name:
             print(f"  Reverse name: {context.reverse_name}")
+        probe_error = context.ping is not None and context.ping.status == RESULT_ERROR
         if context.ping is not None:
             print(f"  ICMP result : {colored_status(context.ping.status)}")
             _print_ping_metrics(context.ping, indent="  ")
         findings = outcome["findings"]
         print(hline("-", W))
-        if not findings:
+        if not findings and not probe_error:
             print(style("  No problems detected for this target.", _GREEN))
         for finding in findings:
             print(f"\n  {colored_status(finding.severity)}  {style(finding.title, bold=True)}")
@@ -344,17 +343,20 @@ class NetWatchApp:
         print(
             f"  {style('#', bold=True):<4} {style('Name', bold=True):<20} "
             f"{style('Target', bold=True):<22} {style('Type', bold=True):<12} "
-            f"{style('Status', bold=True):<10} {style('Uptime', bold=True):>8} {style('Last check', bold=True):<20}"
+            f"{style('Status', bold=True):<13} {style('Uptime', bold=True):>8} {style('Last measured', bold=True):<20}"
         )
         print(hline("-", W))
         for index, device in enumerate(devices, start=1):
-            uptime = f"{device.uptime_pct:.1f}%"
-            last = device.last_check or "-"
+            uptime = format_percent(device.uptime_pct)
+            last = device.last_check or "N/A"
             print(
                 f"  {index:<4} {device.name[:19]:<20} {device.ip[:21]:<22} "
-                f"{device.device_type[:11]:<12} {colored_status(str(device.last_status).upper()):<10} "
+                f"{device.device_type[:11]:<12} {colored_status(device.last_status):<13} "
                 f"{uptime:>8} {last[:19]:<20}"
             )
+            if device.last_status == STATE_PROBE_ERROR or device.last_probe_error or device.last_probe_error_at:
+                detail = format_probe_error(device.last_probe_error, device.last_probe_error_at)
+                print(style(f"      Last probe error: {detail}", _YELLOW))
         print(hline("-", W))
 
     def _add_device(self) -> None:
@@ -488,8 +490,14 @@ class NetWatchApp:
             self.store.save()
         except ValueError as exc:
             print(style(f"  Could not save device results: {exc}", _RED))
-        print(f"  Status : {colored_status(result.status)}")
-        _print_ping_metrics(result)
+        probe_error = result.status == RESULT_ERROR
+        print(f"  Status : {colored_status(STATE_PROBE_ERROR if probe_error else result.status)}")
+        _print_ping_metrics(result, checked_at=device.last_probe_error_at if probe_error else None)
+        if probe_error and device.last_check:
+            print(
+                f"  Last measured ({device.last_check}): latency {format_latency_ms(device.last_latency_ms)}, "
+                f"loss {format_percent(device.last_packet_loss_pct)}, uptime {format_percent(device.uptime_pct)}"
+            )
 
     # ------------------------------------------------------------ monitoring
     def menu_monitor(self) -> None:
@@ -542,14 +550,18 @@ class NetWatchApp:
         print(hline("-", W))
         print(style(f"  Cycle #{cycle}  {_now_clock()}", bold=True))
         for device in devices:
-            state = str(device.last_status).upper()
-            latency = f"{device.last_latency_ms:.1f} ms" if device.last_latency_ms is not None else "-"
-            loss = f"{device.last_packet_loss_pct:.1f}%" if device.last_packet_loss_pct is not None else "-"
+            probe_error = device.last_status == STATE_PROBE_ERROR
+            latency = format_latency_ms(device.last_latency_ms)
+            loss = format_percent(device.last_packet_loss_pct)
+            uptime = format_percent(device.uptime_pct)
+            measured = "last measured: " if probe_error else ""
             print(
-                f"   {colored_status(state)}  {style(device.name, bold=True):<18} "
-                f"{device.ip:<16} latency {latency:>9}  loss {loss:>7}  "
-                f"uptime {device.uptime_pct:>6.1f}%"
+                f"   {colored_status(device.last_status)}  {style(device.name, bold=True):<18} "
+                f"{device.ip:<16} {measured}latency {latency:>9}  loss {loss:>7}  uptime {uptime:>7}"
             )
+            if probe_error:
+                detail = format_probe_error(device.last_probe_error, device.last_probe_error_at)
+                print(style(f"      Last probe error: {detail}", _YELLOW))
 
     def _monitor_summary(self) -> None:
         print()
@@ -619,14 +631,10 @@ class NetWatchApp:
             right = devices[index + 1] if index + 1 < len(devices) else None
             print(f"  {self._node(left)}        {self._node(right) if right else ''}")
         print()
-        print("  Legend: " + "  ".join(
-            [
-                colored_status("ONLINE"),
-                colored_status("OFFLINE"),
-                colored_status("WARNING"),
-                colored_status("UNKNOWN"),
-            ]
-        ))
+        states = ["ONLINE", "OFFLINE", "WARNING", "UNKNOWN"]
+        if any(device.last_status == STATE_PROBE_ERROR for device in devices):
+            states.append(STATE_PROBE_ERROR)
+        print("  Legend: " + "  ".join(colored_status(state) for state in states))
         print()
 
     def _node(self, device: Device) -> str:
@@ -640,13 +648,15 @@ class NetWatchApp:
             "Firewall": "[FW ]",
             "Other": "[DEV]",
         }.get(device.device_type, "[DEV]")
+        latency = f"{device.last_latency_ms:.0f}ms" if device.last_latency_ms is not None else "N/A"
+        box = f"{icon} {device.name} ({device.ip})"
+        if device.last_status == STATE_PROBE_ERROR:
+            return f"{box} {colored_status(STATE_PROBE_ERROR)} (last measured latency: {latency})"
         state = str(device.last_status).upper()
         colour = {"ONLINE": "\x1b[32m", "OFFLINE": "\x1b[31m", "WARNING": "\x1b[33m"}.get(
             state, "\x1b[2m"
         )
-        latency = f"{device.last_latency_ms:.0f}ms" if device.last_latency_ms is not None else "-"
-        box = f"{icon} {device.name} ({device.ip}) {latency}"
-        return style(box, color=colour)
+        return style(f"{box} {latency}", color=colour)
 
     # ------------------------------------------------------------------ logs
     def menu_logs(self) -> None:
@@ -750,7 +760,7 @@ def _safe_ping(target: str, count: int) -> PingResult:
         return ping(target, count=count)
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("Ping failed unexpectedly")
-        return PingResult(target=target, status=RESULT_ERROR, error=str(exc))
+        return PingResult(target=target, status=RESULT_ERROR, packet_loss_pct=None, error=str(exc))
 
 
 def _resolve_for_probe(target: str) -> Optional[str]:
@@ -760,25 +770,26 @@ def _resolve_for_probe(target: str) -> Optional[str]:
     return None
 
 
-def _print_ping_metrics(result: PingResult, indent: str = "  ") -> None:
-    if result.error and result.sent == 0:
+def _print_ping_metrics(
+    result: PingResult, indent: str = "  ", *, checked_at: Optional[str] = None,
+) -> None:
+    if result.status == RESULT_ERROR:
+        print(f"{indent}Metrics   : N/A (probe not measured)")
+        print(f"{indent}Error     : {format_probe_error(result.error, checked_at)}")
         return
-    print(f"{indent}Packets   : {result.received}/{result.sent} replies")
-    if result.packet_loss_pct is not None:
-        print(f"{indent}Loss      : {result.packet_loss_pct:.1f}%")
-    lat = "latency (ms)"
+    replies = f"{result.received}/{result.sent} replies" if result.sent else "N/A"
+    print(f"{indent}Packets   : {replies}")
+    print(f"{indent}Loss      : {format_percent(result.packet_loss_pct)}")
     print(
-        f"{indent}{lat:<13}: min={_fmt_ms(result.min_ms)}  "
+        f"{indent}latency (ms) : min={_fmt_ms(result.min_ms)}  "
         f"avg={_fmt_ms(result.avg_ms)}  max={_fmt_ms(result.max_ms)}"
     )
     if result.error and not result.ok:
-        print(f"{indent}Error     : {result.error}")
+        print(f"{indent}Error     : {format_probe_error(result.error)}")
 
 
-def _fmt_ms(value) -> str:
-    if value is None:
-        return "-"
-    return f"{value:.1f}"
+def _fmt_ms(value: Optional[float]) -> str:
+    return "N/A" if value is None else f"{value:.1f}"
 
 
 def _summarize_subnet(ip: str, netmask: Optional[str]) -> List[tuple]:

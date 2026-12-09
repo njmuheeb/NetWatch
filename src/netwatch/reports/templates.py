@@ -10,6 +10,8 @@ from __future__ import annotations
 import html
 from typing import Any, Dict, List
 
+from ..models.results import RESULT_ERROR, STATE_PROBE_ERROR
+
 _CSS = """
 :root {
   --bg:#0f172a; --panel:#1e293b; --border:#334155; --text:#e2e8f0;
@@ -43,6 +45,7 @@ tr:last-child td{border-bottom:none}
 .mono{font-family:Consolas,Menlo,monospace;font-size:.85rem}
 .muted{color:var(--muted)}
 .findings{margin:0;padding:0;list-style:none}
+.probe-errors{overflow-wrap:anywhere}
 .finding{background:var(--panel);border:1px solid var(--border);border-left:4px solid var(--accent);
          border-radius:8px;padding:12px 14px;margin-bottom:10px}
 .finding.critical{border-left-color:var(--bad)}
@@ -66,11 +69,13 @@ def _esc(value: Any) -> str:
 
 def _pill(value: str) -> str:
     lower = str(value).lower()
+    if lower == STATE_PROBE_ERROR:
+        value = STATE_PROBE_ERROR.upper()
     if lower in ("online", "open", "ok"):
         css = "ok"
     elif lower in ("offline", "closed", "error", "fail"):
         css = "bad"
-    elif lower in ("warning", "warn", "timeout"):
+    elif lower in ("warning", "warn", "timeout", STATE_PROBE_ERROR):
         css = "warn"
     else:
         css = "info"
@@ -90,6 +95,8 @@ def render_html(data: Dict[str, Any]) -> str:
             ("Warning", summary.get("warning", 0), "warn"),
             ("Avg latency", _fmt_ms(summary.get("avg_latency_ms")), ""),
         ]
+        if summary.get(STATE_PROBE_ERROR):
+            items.insert(4, ("Probe errors", summary[STATE_PROBE_ERROR], "warn"))
         parts = []
         for label, value, css in items:
             color = {"ok": "var(--ok)", "bad": "var(--bad)", "warn": "var(--warn)"}.get(css, "var(--accent)")
@@ -165,12 +172,12 @@ def render_html(data: Dict[str, Any]) -> str:
                 f'<td>{_esc(dev.get("name"))}</td>'
                 f'<td class="mono">{_esc(dev.get("ip"))}</td>'
                 f'<td>{_esc(dev.get("device_type"))}</td>'
-                f'<td>{_esc(dev.get("uptime_pct"))}%</td>'
+                f'<td>{_esc(_fmt_pct(dev.get("uptime_pct")))}</td>'
                 f'<td class="mono">{_esc(_fmt_ms(dev.get("last_latency_ms")))}</td>'
                 f'<td class="mono">{_esc(_fmt_ms(dev.get("avg_latency_ms")))}</td>'
-                f'<td class="mono">{_esc(dev.get("last_packet_loss_pct"))}</td>'
+                f'<td class="mono">{_esc(_fmt_pct(dev.get("last_packet_loss_pct")))}</td>'
                 f'<td>{_esc(dev.get("total_checks"))}</td>'
-                f'<td class="mono muted">{_esc(dev.get("last_check") or "-")}</td>'
+                f'<td class="mono muted">{_esc(dev.get("last_check") or "N/A")}</td>'
                 "</tr>"
             )
         return (
@@ -183,23 +190,52 @@ def render_html(data: Dict[str, Any]) -> str:
             + "</table></div>"
         )
 
+    def probe_errors_html() -> str:
+        errors = []
+        for dev in data.get("devices", []):
+            current = dev.get("status") == STATE_PROBE_ERROR
+            message = dev.get("last_probe_error")
+            timestamp = dev.get("last_probe_error_at")
+            if not (current or message or timestamp):
+                continue
+            label = "current" if current else "previous"
+            errors.append(
+                f'<li class="finding warning"><h4>{_pill(STATE_PROBE_ERROR)} &nbsp;{_esc(dev.get("name"))} '
+                f'<span class="muted">({label})</span> <span class="mono muted">{_esc(timestamp)}</span></h4>'
+                f'<p>{_esc(message or "No details available.")}</p></li>'
+            )
+        if not errors:
+            return ""
+        return (
+            '<h2>Probe errors</h2><p class="muted">Uptime uses measured checks only. Last latency, loss '
+            'and check time refer to the last measured probe, not the probe error.</p>'
+            f'<ul class="findings probe-errors">{"".join(errors)}</ul>'
+        )
+
     def connectivity_html() -> str:
         items = data.get("connectivity", [])
         if not items:
             return "<h2>Connectivity results</h2><p class='muted'>No live connectivity tests were run for this report.</p>"
         rows = []
         for item in items:
+            probe_error = item.get("status") == RESULT_ERROR
+            received, sent = item.get("received"), item.get("sent")
+            replies = "N/A" if probe_error or received is None or not sent else f"{received}/{sent}"
+            resolved = item.get("resolved_ip") or ("N/A" if probe_error else item.get("host"))
+            detail = _esc(item.get("error") or "-")
+            if probe_error and item.get("checked_at"):
+                detail += f'<br><span class="mono">{_esc(item["checked_at"])}</span>'
             rows.append(
                 "<tr>"
                 f'<td>{_pill(item.get("status"))}</td>'
                 f'<td>{_esc(item.get("host"))}</td>'
-                f'<td class="mono">{_esc(item.get("resolved_ip") or item.get("host"))}</td>'
-                f'<td>{_esc(item.get("received"))}/{_esc(item.get("sent"))}</td>'
+                f'<td class="mono">{_esc(resolved)}</td>'
+                f'<td>{_esc(replies)}</td>'
                 f'<td>{_esc(_fmt_ms(item.get("min_ms")))}</td>'
                 f'<td>{_esc(_fmt_ms(item.get("avg_ms")))}</td>'
                 f'<td>{_esc(_fmt_ms(item.get("max_ms")))}</td>'
-                f'<td>{_esc(item.get("packet_loss_pct"))}%</td>'
-                f'<td class="muted">{_esc(item.get("error") or "-")}</td>'
+                f'<td>{_esc(_fmt_pct(item.get("packet_loss_pct")))}</td>'
+                f'<td class="muted">{detail}</td>'
                 "</tr>"
             )
         return (
@@ -235,7 +271,11 @@ def render_html(data: Dict[str, Any]) -> str:
     def findings_html() -> str:
         items = data.get("findings", [])
         if not items:
-            return "<h2>Troubleshooting findings</h2><p class='muted'>No issues were identified for the targets tested.</p>"
+            message = (
+                "No troubleshooting findings were recorded."
+                if summary.get(STATE_PROBE_ERROR) else "No issues were identified for the targets tested."
+            )
+            return f"<h2>Troubleshooting findings</h2><p class='muted'>{message}</p>"
         parts = []
         for item in items:
             severity = item.get("severity")
@@ -271,6 +311,7 @@ def render_html(data: Dict[str, Any]) -> str:
         + cards()
         + system_html()
         + devices_html()
+        + probe_errors_html()
         + connectivity_html()
         + ports_html()
         + findings_html()
@@ -293,9 +334,13 @@ def _netmask_label(primary: dict) -> str:
     return str(mask)
 
 
+def _fmt_pct(value: Any) -> str:
+    return "N/A" if value is None or value == "" else f"{value}%"
+
+
 def _fmt_ms(value: Any) -> str:
     if value is None or value == "":
-        return "-"
+        return "N/A"
     try:
         number = float(value)
     except (TypeError, ValueError):

@@ -15,9 +15,14 @@ from netwatch.models.finding import SEVERITY_WARNING, Finding
 from netwatch.models.results import (
     PORT_CLOSED,
     PORT_OPEN,
+    RESULT_ERROR,
+    STATE_OFFLINE,
+    STATE_ONLINE,
+    STATE_PROBE_ERROR,
     PingResult,
     PortResult,
 )
+from netwatch.monitoring import engine
 from netwatch.monitoring.store import DeviceStore
 from netwatch.network.info import NetInfo
 from netwatch.reports import service
@@ -33,6 +38,7 @@ from netwatch.reports.service import (
 )
 from netwatch.reports.templates import render_html
 from netwatch.reports.xlsx import write_xlsx
+from netwatch.troubleshooting.engine import DiagnosticContext
 
 
 def _fake_net_info() -> NetInfo:
@@ -70,8 +76,6 @@ def _offline_outcome(device):
 
 
 def _context(device, ping, ports):
-    from netwatch.troubleshooting.engine import DiagnosticContext
-
     return DiagnosticContext(
         target=device.ip, is_ip=True, dns_resolved=True,
         resolved_addresses=[device.ip],
@@ -89,6 +93,11 @@ def _online():
 def _offline():
     return PingResult(target="t", sent=3, received=0, packet_loss_pct=100.0,
                       status="OFFLINE")
+
+
+def _error_outcome(device, error):
+    ping = PingResult(target=device.ip, status=RESULT_ERROR, packet_loss_pct=None, error=error)
+    return {"context": _context(device, ping=ping, ports=[]), "findings": []}
 
 
 def _config(tmp_path) -> AppConfig:
@@ -115,6 +124,7 @@ class TestBuildReportData:
         assert data["system"]["hostname"] == "test-host"
         assert data["summary"]["total_devices"] == 1
         assert data["summary"]["online"] == 1
+        assert data["summary"][STATE_PROBE_ERROR] == 0
         assert data["devices"][0]["name"] == "Web"
         assert data["devices"][0]["status"] == "online"
         assert data["devices"][0]["total_checks"] == 1
@@ -132,8 +142,17 @@ class TestBuildReportData:
                                  diag_fn=lambda d, c, activity=None: _offline_outcome(d),
                                  net_info=_fake_net_info())
         assert data["summary"]["offline"] == 1
+        assert data["summary"][STATE_PROBE_ERROR] == 0
         assert data["connectivity"][0]["status"] == "OFFLINE"
         assert data["connectivity"][0]["packet_loss_pct"] == 100.0
+        device = data["devices"][0]
+        assert device["status"] == STATE_OFFLINE
+        assert device["total_checks"] == device["failed_checks"] == 1
+        assert device["uptime_pct"] == 0.0
+        assert device["last_packet_loss_pct"] == 100.0
+        assert device["last_latency_ms"] is None
+        assert device["last_failure"] == device["last_check"]
+        assert device["last_probe_error_at"] is None
 
     def test_no_live_uses_stored_metrics(self, tmp_path):
         config = _config(tmp_path)
@@ -143,9 +162,86 @@ class TestBuildReportData:
                                      AssertionError("no diag expected in no-live mode")),
                                  net_info=_fake_net_info())
         assert data["summary"]["total_devices"] == 1
+        assert data["summary"]["avg_latency_ms"] is None
+        assert data["summary"]["unknown"] == 1
         assert data["connectivity"] == []
         assert data["ports"] == []
         assert "without live device checks" in data["generator"]["note"]
+        for field in ("uptime_pct", "last_latency_ms", "last_packet_loss_pct", "last_check"):
+            assert data["devices"][0][field] is None
+        html = render_html(data)
+        assert "<td>N/A</td>" in html
+        assert "N/A%" not in html and "<td>%</td>" not in html
+        assert "<h2>Probe errors</h2>" not in html
+
+    def test_live_probe_errors_do_not_skew_stored_measurements(self, tmp_path, monkeypatch):
+        failed_at = "2026-01-01T00:00:01"
+        measured_at = "2026-01-01T00:00:02"
+        error_at = "2026-01-01T00:00:03"
+        clock = Mock(side_effect=[failed_at, measured_at, error_at, error_at])
+        monkeypatch.setattr(engine, "_iso_now", clock)
+        device = Device(name="Web", ip="192.0.2.5")
+        engine.apply_ping_result(device, _offline())
+        engine.apply_ping_result(device, _online())
+        store = _store(tmp_path, [device])
+        save = Mock(side_effect=AssertionError("reports must not save device metrics"))
+        monkeypatch.setattr(store, "save", save)
+        config, net_info = _config(tmp_path), _fake_net_info()
+        stored_before = store.all()[0].to_dict()
+        measured = build_report_data(config, store, run_live=False, net_info=net_info)["devices"][0]
+        error = "Local ping helper timed out"
+
+        for _ in range(2):
+            data = build_report_data(
+                config, store, diag_fn=lambda d, c, activity=None: _error_outcome(d, error), net_info=net_info,
+            )
+            assert data["devices"][0] == {
+                **measured, "status": STATE_PROBE_ERROR, "last_probe_error": error, "last_probe_error_at": error_at,
+            }
+            assert data["summary"]["avg_latency_ms"] == measured["last_latency_ms"] == 2.5
+            assert data["summary"][STATE_PROBE_ERROR] == 1
+            assert data["connectivity"][0]["checked_at"] == error_at
+            assert data["connectivity"][0]["packet_loss_pct"] is None
+        assert store.all()[0].to_dict() == stored_before
+        save.assert_not_called()
+
+    def test_dns_error_is_not_an_icmp_nonreply(self, tmp_path):
+        store = _store(tmp_path, [Device(name="Router", ip="router.test")])
+        context = DiagnosticContext(target="router.test", dns_resolved=False, dns_error="name not found")
+        data = build_report_data(
+            _config(tmp_path), store, diag_fn=Mock(return_value={"context": context}), net_info=_fake_net_info(),
+        )
+
+        row, = data["devices"]
+        conn, = data["connectivity"]
+        assert data["summary"]["offline"] == 0
+        assert row["status"] == STATE_PROBE_ERROR
+        assert row["last_probe_error"] == "DNS resolution failed: name not found"
+        assert row["total_checks"] == row["failed_checks"] == 0
+        assert row["last_packet_loss_pct"] is row["uptime_pct"] is row["last_failure"] is None
+        assert conn["status"] == RESULT_ERROR
+        assert conn["resolved_ip"] is conn["packet_loss_pct"] is None
+
+    def test_no_live_report_shows_error_history_after_recovery(self, tmp_path, monkeypatch):
+        error_at = "2026-01-01T00:00:01"
+        checked_at = "2026-01-01T00:00:02"
+        device = Device(name="Recovered", ip="192.0.2.5")
+        device.record_probe_error(detail="Ping tool unavailable", timestamp=error_at)
+        monkeypatch.setattr(engine, "_iso_now", lambda: checked_at)
+        engine.apply_ping_result(device, _online())
+        store = _store(tmp_path, [device])
+        data = build_report_data(_config(tmp_path), store, run_live=False, net_info=_fake_net_info())
+
+        row, = data["devices"]
+        assert row["status"] == STATE_ONLINE
+        assert row["last_probe_error"] == "Ping tool unavailable"
+        assert row["last_probe_error_at"] == error_at
+        assert row["last_check"] == checked_at
+        assert data["summary"][STATE_PROBE_ERROR] == 0
+        html = render_html(data)
+        assert 'class="l">Probe errors</div>' not in html
+        assert 'class="muted">(previous)</span>' in html
+        assert error_at in html
 
     def test_generated_at_follows_live_evidence(self, tmp_path, monkeypatch):
         checked_at = "2026-01-01T00:00:02"
@@ -185,11 +281,76 @@ class TestGenerateReport:
         assert "Network Health Report" in html
         assert html.count('<div class="table-scroll"><table>') == 4
         assert ".table-scroll{overflow-x:auto}" in html
+        assert '<h2>Probe errors</h2>' not in html
 
         with open([p for p in paths["csv"] if p.endswith("_devices.csv")][0],
                   newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         assert rows and rows[0]["name"] == "Web"
+
+    def test_probe_error_exports_keep_details_and_missing_metrics(self, tmp_path, monkeypatch):
+        error = '=ping helper <missing> & "unavailable"'
+        checked_at = "2026-01-01T00:00:05"
+        monkeypatch.setattr(engine, "_iso_now", lambda: checked_at)
+        store = _store(tmp_path, [Device(name="Unmeasured", ip="192.0.2.5")])
+        paths = generate_report(
+            _config(tmp_path), store, diag_fn=lambda d, c, activity=None: _error_outcome(d, error),
+            net_info=_fake_net_info(),
+        )
+
+        data = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
+        assert data["summary"][STATE_PROBE_ERROR] == 1
+        device, = data["devices"]
+        assert device["status"] == STATE_PROBE_ERROR
+        assert device["last_probe_error"] == error
+        assert device["last_probe_error_at"] == checked_at
+        assert device["uptime_pct"] is device["last_packet_loss_pct"] is device["last_check"] is None
+        assert device["total_checks"] == device["failed_checks"] == 0
+        conn, = data["connectivity"]
+        assert conn["status"] == RESULT_ERROR
+        assert conn["packet_loss_pct"] is conn["avg_ms"] is None
+        assert conn["checked_at"] == checked_at
+
+        device_csv, conn_csv = paths["csv"][:2]
+        with open(device_csv, newline="", encoding="utf-8") as handle:
+            device_csv_row, = csv.DictReader(handle)
+        with open(conn_csv, newline="", encoding="utf-8") as handle:
+            conn_csv_row, = csv.DictReader(handle)
+        assert device_csv_row["status"] == STATE_PROBE_ERROR
+        assert device_csv_row["last_probe_error"] == "'" + error
+        assert device_csv_row["last_probe_error_at"] == checked_at
+        assert device_csv_row["uptime_pct"] == device_csv_row["last_packet_loss_pct"] == ""
+        assert conn_csv_row["status"] == RESULT_ERROR
+        assert conn_csv_row["error"] == "'" + error
+        assert conn_csv_row["checked_at"] == checked_at
+        assert conn_csv_row["packet_loss_pct"] == ""
+
+        html = Path(paths["html"]).read_text(encoding="utf-8")
+        assert '<div class="n" style="color:var(--warn)">1</div><div class="l">Probe errors</div>' in html
+        assert '<span class="pill warn">PROBE_ERROR</span>' in html
+        assert '<span class="pill bad">ERROR</span>' in html
+        assert 'last measured probe' in html and checked_at in html
+        assert error not in html
+        assert '=ping helper &lt;missing&gt; &amp; &quot;unavailable&quot;' in html
+        assert '<td>0/0</td>' not in html and 'N/A%' not in html
+        assert 'No issues were identified' not in html
+
+        workbook = load_workbook(paths["xlsx"])
+        summary = {label.value: value for label, value in workbook["Summary"].iter_rows(max_col=2)}
+        assert summary["Probe errors"].value == 1 and summary["Probe errors"].data_type == "n"
+        assert summary["Average latency (ms)"].value == "N/A"
+        cells = dict(zip(DEVICE_FIELDS, workbook["Devices"][2]))
+        assert cells["status"].value == STATE_PROBE_ERROR
+        assert cells["last_probe_error"].value == error and cells["last_probe_error"].data_type == "s"
+        assert cells["last_probe_error_at"].value == checked_at
+        assert cells["uptime_pct"].value is cells["last_packet_loss_pct"].value is None
+        assert cells["total_checks"].value == 0 and cells["total_checks"].data_type == "n"
+        assert cells["enabled"].data_type == "b"
+        cells = dict(zip(CONNECTIVITY_FIELDS, workbook["Connectivity"][2]))
+        assert cells["status"].value == RESULT_ERROR
+        assert cells["error"].value == error and cells["error"].data_type == "s"
+        assert cells["checked_at"].value == checked_at
+        assert cells["avg_ms"].value is cells["packet_loss_pct"].value is None
 
     def test_html_escapes_device_names(self, tmp_path):
         config = _config(tmp_path)
@@ -303,7 +464,7 @@ def test_html_escapes_latency_text_and_preserves_numeric_labels():
 
     assert latency not in rendered
     assert rendered.count("readings &lt;pending&gt; &amp; provisional") == 6
-    assert "<td>&lt;1 ms</td><td>2.5 ms</td><td>-</td>" in rendered
+    assert "<td>&lt;1 ms</td><td>2.5 ms</td><td>N/A</td>" in rendered
 
 
 def test_html_preserves_severity_text_with_safe_classes():
@@ -358,6 +519,8 @@ class TestXlsxReport:
             expected = parsed["devices"][0][field]
             # JSON null and empty string both surface as blank cells in XLSX.
             assert ("" if actual is None else actual) == ("" if expected is None else expected)
+        assert sheet.cell(row=2, column=DEVICE_FIELDS.index("uptime_pct") + 1).data_type == "n"
+        assert sheet.cell(row=2, column=DEVICE_FIELDS.index("last_packet_loss_pct") + 1).data_type == "n"
 
     def test_connectivity_and_ports_data_present(self, tmp_path):
         paths = self._generate(tmp_path)
@@ -414,9 +577,13 @@ class TestXlsxReport:
                   for r in range(1, summary.max_row + 1)}
         assert values["Total devices"] == 1
         assert values["Unknown"] == 1
+        assert values["Probe errors"] == 0
         assert values["Average latency (ms)"] == "N/A"
         assert values["Hostname"] == "test-host"
         assert values["Default gateway"] == "192.168.1.1"
+        cells = dict(zip(DEVICE_FIELDS, workbook["Devices"][2]))
+        assert cells["uptime_pct"].value is cells["last_packet_loss_pct"].value is None
+        assert cells["last_probe_error"].value is cells["last_probe_error_at"].value is None
 
     def test_formula_like_values_stay_text(self, tmp_path):
         paths = self._generate(

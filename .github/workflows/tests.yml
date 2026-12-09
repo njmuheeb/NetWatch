@@ -31,11 +31,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Use patched pip on current Python
+        if: matrix.python != '3.8'
+        run: python -m pip install --upgrade "pip>=26.2"
       - name: Install package and tests
         run: python -m pip install -e ".[dev]"
       - name: Check dependencies
         run: python -m pip check
       - name: Compile source and tests
         run: python -m compileall -q src tests
+      - name: Check CLI entry points
+        run: |
+          python -m netwatch --help
+          netwatch --version
       - name: Run tests
         run: python -m pytest --basetemp "${{ runner.temp }}/netwatch-pytest"

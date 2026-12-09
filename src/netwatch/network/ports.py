@@ -19,7 +19,7 @@ from typing import List, Optional
 
 from ..config.defaults import SERVICES
 from ..models.results import PORT_CLOSED, PORT_OPEN, PORT_TIMEOUT, PortResult
-from .validators import validate_port
+from .validators import validate_port, validate_target
 
 logger = logging.getLogger("netwatch.network.ports")
 
@@ -91,7 +91,11 @@ def check_port(host: str, port: int, timeout_sec: Optional[float] = None) -> Por
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         return PortResult(host=host, port=port, service="invalid", status=PORT_TIMEOUT,
                           detail="invalid port number")
-    return _connect(host, port, timeout_sec)
+    valid, reason = validate_target(host)
+    if not valid:
+        return PortResult(host=host, port=port, service="invalid", status=PORT_TIMEOUT,
+                          detail=reason)
+    return _connect(host.strip(), port, timeout_sec)
 
 
 def is_valid_port_list(port_list: object) -> bool:
@@ -123,13 +127,18 @@ def check_ports(
 ) -> List[PortResult]:
     """Check the given ports, using common ports only when ``ports`` is None.
 
-    An empty list or a list with any invalid entry returns no results and
-    makes no connections.
+    An invalid target, an empty list, or a list with any invalid entry returns
+    no results and makes no connections.
     """
     if ports is None:
         ports = DEFAULT_PORT_LIST
     if not is_valid_port_list(ports):
         return []
+    valid, reason = validate_target(host)
+    if not valid:
+        logger.warning("Cannot check TCP ports: %s", reason)
+        return []
+    host = host.strip()
     timeout_sec = timeout_sec or 3.0
     if port_names is None:
         port_names = SERVICES
