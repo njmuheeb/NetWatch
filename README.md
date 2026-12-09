@@ -12,7 +12,7 @@ NetWatch gives a technician a consistent way to collect that evidence, track
 changes on a known device list, and hand off a point-in-time report.
 
 **Version 1.0.0** | [GitHub Releases](https://github.com/njmuheeb/NetWatch/releases) |
-[Changelog](CHANGELOG.md)
+[Changelog](CHANGELOG.md) | [Verification report](FINAL_VERIFICATION_REPORT.md)
 
 [Demo gallery](#screenshots--demo) | [Quick start](#quick-start) |
 [Architecture](#architecture) | [Verification](#testing-and-verification)
