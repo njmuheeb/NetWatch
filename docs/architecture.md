@@ -1,7 +1,7 @@
 # NetWatch - Architecture
 
-This document describes how NetWatch is organised. It is written for
-recruiters, maintainers and anyone curious about the design choices.
+NetWatch separates network I/O, monitoring state, diagnostic rules, and
+presentation. The interactive menu and CLI flags use the same operations.
 
 ## High-level design
 
@@ -26,28 +26,24 @@ NetWatch follows a **layered, separation-of-concerns architecture**:
 └──────────────────────────────────────────────────────────┘
 ```
 
-Each layer only depends on the layers beneath it:
-
-* **UI code never talks to the OS directly** - it calls into the
-  `network`, `monitoring`, `troubleshooting` and `reports` packages.
-* **Business logic never prints to the terminal** - screens are
-  rendered by the UI layer.
-* **Networking code never trusts user input** - every target passes
-  through `network/validators.py` first.
-* **Reports and the UI are driven by plain JSON-safe dictionaries**,
-  which also makes the report formats trivial to extend.
+The I/O routines return typed results from `models/`. The UI renders those
+results, the troubleshooting engine evaluates a diagnostic context without I/O,
+and the report service converts the snapshot into a shared export structure.
 
 ## Package map
 
 ### `netwatch.config`
-Configuration resolution with three override layers:
+`AppConfig` starts with built-in defaults, then merges `netwatch.json` or
+the JSON passed to `--config`. Recognized settings from process variables
+such as `NETWATCH_MONITOR_INTERVAL` override JSON. For a root `.env` file,
+the parser uses bare names such as `MONITOR_INTERVAL`; when both are present,
+the bare dotenv value wins over the corresponding process variable. The
+prefixed examples in `.env.example` are process variable names.
 
-1. built-in defaults (`config/defaults.py`),
-2. optional `netwatch.json` config file (`--config`),
-3. `NETWATCH_*` environment variables / `.env` file.
-
-`AppConfig` resolves all relative paths against the project root and
-creates the `data/`, `logs/` and `reports/` directories at startup.
+Relative runtime paths resolve against the inferred application root, not the
+directory of the JSON file. Startup creates the configured data, log, and report
+directories. Use absolute runtime paths to keep a demo or test run separate
+from normal state, and check for conflicting `.env` values.
 
 ### `netwatch.core`
 * `activity.py` - configures Python `logging` (file + console) and
@@ -66,16 +62,17 @@ Everything that touches the OS networking facilities:
 
 | Module | Responsibility |
 |---|---|
-| `validators.py` | IPv4 / hostname / port validation. Security boundary. |
-| `dns_utils.py` | A/AAAA resolution and reverse (PTR) lookups. |
+| `validators.py` | Syntax validation for IPv4 addresses, hostnames, and TCP ports. |
+| `dns_utils.py` | IPv4 hostname resolution and reverse (PTR) lookups through the OS resolver. |
 | `ping.py` | Cross-platform ICMP ping via the OS `ping` tool + output parser. |
 | `ports.py` | TCP connect checks for well-known services. |
 | `info.py` | Interface / gateway / DNS collection (Windows + Linux parsers). |
 
 **Why parse the OS `ping` instead of sending ICMP directly?** Sending raw
 ICMP requires administrator/root privileges and platform-specific code.
-Invoking the system ping tool works unprivileged on Windows and Linux, and
-keeps the project 100% standard-library.
+Invoking the system tool avoids implementing a raw ICMP socket and keeps the
+networking code within the standard library. Availability and permissions
+depend on the operating system's `ping` installation.
 
 ### `netwatch.monitoring`
 * `store.py` - `DeviceStore`: thread-safe, validated, JSON-persisted CRUD
@@ -92,10 +89,11 @@ keeps the project 100% standard-library.
   checks for one target and feeds the rule engine.
 
 ### `netwatch.reports`
-* `service.py` - collects the report data (live or stored) and exports
-  JSON, CSV and HTML.
-* `templates.py` - self-contained HTML template with embedded CSS. Every
-  dynamic value is HTML-escaped.
+* `service.py` - collects local inventory and device metrics, then writes
+  JSON, HTML, and four CSV tables (devices, connectivity, ports, and findings).
+* `templates.py` - self-contained HTML renderer with embedded CSS and escaped
+  display text. Escaping does not anonymize the data.
+* `xlsx.py` - formats the snapshot as an Excel workbook using `openpyxl`.
 
 ### `netwatch.ui`
 * `console.py` - ANSI colors, safe input prompts, status rendering.
@@ -108,33 +106,43 @@ Argument parsing and process entry point (`python -m netwatch`).
 ## Key flows
 
 ### Connectivity test (single target)
-```
-validate target → resolve DNS → reverse lookup → ping → print metrics
+```text
+validate -> resolve hostname to IPv4 or accept literal address
+         -> attempt PTR lookup for a literal -> ping -> print metrics
 ```
 
 ### Monitoring cycle
-```
-engine.run_one_cycle()
-  └─ ThreadPoolExecutor: probe each enabled device
-       └─ probe_device(): ping → record_probe() → derive_status()
-  └─ persist store + activity log
+```text
+MonitorEngine.run()
+    -> run_one_cycle(): ping each enabled device in a worker pool
+    -> record loss, latency, success/failure counts, and status
+    -> append activity, render the cycle, and save the store
 ```
 
+Uptime is the percentage of successful probes. The persisted device record
+contains counters and a bounded recent history, not a historical database.
+
 ### Report generation
-```
+```text
 generate_report()
-  └─ build_report_data()
-       ├─ collect_network_info()            (local facts)
-       └─ for each device: run_troubleshooting()  (live checks)
-  └─ write JSON / CSV / HTML
+    -> collect local system and interface inventory
+    -> live: run troubleshooting once per enabled device, refresh snapshot metrics
+    -> no-live: use persisted metrics, omit live evidence and findings
+    -> write reports for local use; open the HTML separately in a browser
 ```
+
+The live diagnostic can add a check to the metrics displayed in the report;
+the report service does not save those refreshed metrics to the device store.
+Both report modes contain potentially identifying data. For default output
+paths and instructions on what to redact, see [security](security.md).
 
 ## Concurrency model
 
 Monitoring uses a single `ThreadPoolExecutor` per cycle with a bounded
-number of workers (default 5). Each probe is independent, so a slow or
-unreachable device cannot delay the others. The `DeviceStore` uses a
-re-entrant lock; all mutations (add/edit/delete/save) are synchronized.
+number of workers (default 5). Probes can run in parallel, but a cycle must
+finish before the next begins. The `DeviceStore` uses a re-entrant lock for
+state operations and atomically replaces its JSON file. Live report
+diagnostics are sequential.
 
 ## Cross-platform notes
 
@@ -146,14 +154,15 @@ re-entrant lock; all mutations (add/edit/delete/save) are synchronized.
 | Ping | `ping -n -w` | `ping -c -W` |
 | ANSI colors | enabled via `SetConsoleMode` | native |
 
-All parsers are pure functions with unit tests, so both platforms are
-continuously verified without needing the actual OS.
+Parser tests exercise Windows and Linux output formats. The full-suite
+verification in the [README](../README.md) covers Windows; it does not imply
+that both operating systems were exercised end to end.
 
 ## Error-handling philosophy
 
-* Every OS call is wrapped; failures degrade to "not available" instead
-  of crashing.
-* User input is re-validated at every entry point.
-* File writes are atomic; corrupt state files load as empty.
-* The UI catches unexpected exceptions, logs them, and returns to the
-  menu instead of terminating.
+* Missing or unsupported network data can appear as unavailable fields;
+  check failures are represented in diagnostic results and logs.
+* Device-state JSON writes are atomic, and a corrupt store can load as empty.
+  Reports are independent file writes, not an atomic bundle.
+* The interactive menu catches action errors, logs them, and returns control
+  to the operator.

@@ -1,9 +1,8 @@
 # NetWatch - Troubleshooting Guide
 
-This document explains the rule-based troubleshooting engine: how it
-decides what is wrong, what each finding means, and what the suggested
-next steps are. It is written so an entry-level engineer can use it as a
-real-world decision aid.
+Use the troubleshooting assistant to separate name resolution, host
+reachability, and TCP service availability. Findings are explanations of
+observations, not a definitive root cause.
 
 ## How to trigger a diagnosis
 
@@ -12,16 +11,22 @@ real-world decision aid.
 python -m netwatch          # menu option 5
 
 # one-shot
-python -m netwatch --troubleshoot 192.168.1.1
-python -m netwatch --troubleshoot router.local
+python -m netwatch --troubleshoot 127.0.0.1
 ```
 
 For a single target NetWatch performs, in order:
 
-1. **DNS resolution** (hostnames only),
-2. **ICMP ping** (3 requests by default),
-3. **TCP checks on ports 80 and 443** (only when the host answers ping),
-4. rule evaluation.
+1. **Name resolution.** For a hostname, resolve IPv4 and use the first address.
+   For an IPv4 literal, attempt an informational reverse lookup instead.
+2. **ICMP ping.** Send three echo requests by default, using the monitoring
+   ping count setting.
+3. **TCP checks on ports 80 and 443.** Attempt these only after an ICMP reply.
+   No HTTP request or TLS handshake is sent.
+4. **Rule evaluation.** Return findings in severity order with suggested next
+   steps. Suggested commands are not run automatically.
+
+Run this only on an authorized target. If the expected service is not a web
+port, use the standalone TCP check with a specific `--port` instead.
 
 ## The decision logic
 
@@ -51,7 +56,7 @@ positive source - a host that blocks ICMP looks "offline" to ping.
 concluding the device is down.
 
 ### Rule 3 - High / critical latency
-**Trigger:** host answers ping with average latency above thresholds
+**Trigger:** host answers ping with average latency at or above a threshold
 (default 150 ms warning, 400 ms critical).
 
 **Meaning:** congestion, Wi-Fi issues, long-distance routing, saturated
@@ -94,19 +99,15 @@ services, or firewall rules restrict the checked ports.
 
 ## Reading the output
 
-Each finding is rendered as:
+In the [loopback demo](screenshots/05-troubleshooting.png), ICMP succeeded
+while TCP/443 refused the connection. The assistant flags the missing HTTPS
+listener without declaring the computer down. That is expected for a local
+machine with no HTTPS service configured.
 
-```
-  WARNING  HTTPS (port 443) service may be unavailable
-  The host answers ICMP but TCP port 443 is closed (connection refused).
-    - The web service may be stopped or crashed - check the application/service status.
-    - Confirm the HTTPS server is bound to the correct interface/IP.
-    - Check the host firewall: it may not allow inbound TCP/443.
-    - Verify a reverse proxy / load balancer in front of the server is running.
-```
-
-Findings also appear in generated reports (JSON/CSV/HTML) with the same
-severity labels: `CRITICAL`, `WARNING`, `INFO`.
+Findings show a severity (`CRITICAL`, `WARNING`, or `INFO`), the triggering
+observation, and possible next steps. They also appear in live reports. The
+dashboard status is calculated separately: a port warning does not change
+an ICMP-based monitoring result to `OFFLINE`.
 
 ## Interpreting the ICMP "false negative"
 
@@ -115,11 +116,16 @@ availability*:
 
 | Ping | Port 80 | Port 443 | Likely meaning |
 |---|---|---|---|
-| ONLINE | OPEN | OPEN | Healthy web server |
-| ONLINE | OPEN | CLOSED | Web server without TLS |
-| ONLINE | CLOSED | CLOSED | Host up, service not running / not exposed |
-| ONLINE | TIMEOUT | TIMEOUT | Host up, firewall filters these ports |
-| OFFLINE | (not checked) | (not checked) | Host down, ICMP blocked, or unreachable |
+| Replies | `OPEN` | `OPEN` | Both TCP listeners accept connections; verify HTTP and TLS separately. |
+| Replies | `OPEN` | `CLOSED` | Port 80 is reachable and 443 refused the connection; check the expected listener and binding. |
+| Replies | `CLOSED` | `CLOSED` | Host responds to ICMP, but neither port accepts a connection. |
+| Replies | `TIMEOUT` | `TIMEOUT` | Host responds to ICMP, but the TCP attempts did not complete; check filtering and the path. |
+| No replies | Not checked | Not checked | Host may be down, unreachable, or blocking ICMP. |
+
+When ICMP is blocked, test the expected and authorized TCP port separately.
+A TCP timeout is not proof of filtering, and an open port is not proof of
+service health. Correlate the result with the service configuration or logs
+before making a change.
 
 ## Extending the engine
 
