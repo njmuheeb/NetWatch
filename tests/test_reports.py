@@ -3,6 +3,8 @@
 import csv
 import json
 import zipfile
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from openpyxl import load_workbook
@@ -18,6 +20,7 @@ from netwatch.models.results import (
 )
 from netwatch.monitoring.store import DeviceStore
 from netwatch.network.info import NetInfo
+from netwatch.reports import service
 from netwatch.reports.service import (
     CONNECTIVITY_FIELDS,
     DEVICE_FIELDS,
@@ -25,7 +28,11 @@ from netwatch.reports.service import (
     PORT_FIELDS,
     build_report_data,
     generate_report,
+    write_csv,
+    write_json,
 )
+from netwatch.reports.templates import render_html
+from netwatch.reports.xlsx import write_xlsx
 
 
 def _fake_net_info() -> NetInfo:
@@ -85,9 +92,9 @@ def _offline():
 
 
 def _config(tmp_path) -> AppConfig:
-    root = tmp_path / "root"
-    root.mkdir()
-    return AppConfig(root_dir=str(root), env={})
+    config = Mock(spec=AppConfig, report_dir=str(tmp_path / "reports"))
+    config.get.side_effect = lambda *path, default=None: default
+    return config
 
 
 def _store(tmp_path, devices):
@@ -110,6 +117,9 @@ class TestBuildReportData:
         assert data["summary"]["online"] == 1
         assert data["devices"][0]["name"] == "Web"
         assert data["devices"][0]["status"] == "online"
+        assert data["devices"][0]["total_checks"] == 1
+        assert store.all()[0].total_checks == 0
+        assert not store.all()[0].history
         assert data["connectivity"][0]["status"] == "ONLINE"
         assert len(data["ports"]) == 2
         assert len(data["findings"]) == 1
@@ -135,6 +145,22 @@ class TestBuildReportData:
         assert data["summary"]["total_devices"] == 1
         assert data["connectivity"] == []
         assert data["ports"] == []
+        assert "without live device checks" in data["generator"]["note"]
+
+    def test_generated_at_follows_live_evidence(self, tmp_path, monkeypatch):
+        checked_at = "2026-01-01T00:00:02"
+        generated_at = "2026-01-01T00:00:03"
+        monkeypatch.setattr(service, "_iso_now", Mock(side_effect=[checked_at, generated_at]))
+        store = _store(tmp_path, [Device(name="Web", ip="10.0.0.5")])
+
+        data = build_report_data(
+            _config(tmp_path), store,
+            diag_fn=lambda d, c, activity=None: _online_outcome(d),
+            net_info=_fake_net_info(),
+        )
+
+        assert data["connectivity"][0]["checked_at"] == checked_at
+        assert data["generator"]["generated_at"] == generated_at
 
 
 class TestGenerateReport:
@@ -157,6 +183,8 @@ class TestGenerateReport:
         html = open(paths["html"], encoding="utf-8").read()
         assert "<html" in html
         assert "Network Health Report" in html
+        assert html.count('<div class="table-scroll"><table>') == 4
+        assert ".table-scroll{overflow-x:auto}" in html
 
         with open([p for p in paths["csv"] if p.endswith("_devices.csv")][0],
                   newline="", encoding="utf-8") as handle:
@@ -177,8 +205,117 @@ class TestGenerateReport:
         config = _config(tmp_path)
         store = _store(tmp_path, [])
         out_dir = tmp_path / "nested" / "reports"
-        paths = generate_report(config, store, run_live=False, out_dir=str(out_dir))
+        paths = generate_report(config, store, run_live=False, out_dir=str(out_dir),
+                                stem="Lab report.v1", net_info=_fake_net_info())
         assert paths["json"].startswith(str(out_dir))
+        assert Path(paths["json"]).name == "Lab report.v1.json"
+
+    @pytest.mark.parametrize("stem", [
+        "", ".", "..", "/review", "nested/review", r"nested\review", "C:review",
+        "review:notes", 'review?"', "review\x00", "review\x1f", "review ", "review.",
+        "cOn", "PRN.txt", "NUL .txt", "COM9", "LPT\u00b3.txt", "CONOUT$",
+    ])
+    def test_invalid_stem_is_rejected_before_report_work(self, tmp_path, monkeypatch, stem):
+        out_dir = tmp_path / "missing"
+        store = Mock(spec=DeviceStore)
+        diag = Mock(side_effect=AssertionError("unexpected report diagnostic"))
+        open_report = Mock(side_effect=AssertionError("unexpected report file access"))
+        monkeypatch.setattr(service, "open", open_report, raising=False)
+
+        with pytest.raises(ValueError, match="report filename stem"):
+            generate_report(_config(tmp_path), store, out_dir=str(out_dir), stem=stem,
+                            diag_fn=diag, net_info=_fake_net_info())
+        assert not out_dir.exists()
+        store.all.assert_not_called()
+        diag.assert_not_called()
+
+        with pytest.raises(ValueError, match="report filename stem"):
+            write_csv({}, str(tmp_path), stem)
+        open_report.assert_not_called()
+
+    def test_same_timestamp_does_not_overwrite_any_report_artifacts(self, tmp_path, monkeypatch):
+        stamp = "netwatch_report_20260101_000000"
+        monkeypatch.setattr(service, "_timestamp_stem", lambda: stamp)
+        config = _config(tmp_path)
+        store = _store(tmp_path, [])
+        info = _fake_net_info()
+        first = generate_report(config, store, run_live=False, out_dir=str(tmp_path), net_info=info)
+        partial = tmp_path / f"{stamp}_2_ports.csv"
+        partial.write_text("synthetic prior export", encoding="utf-8")
+        info.hostname = "second-test-host"
+        second = generate_report(config, store, run_live=False, out_dir=str(tmp_path), net_info=info)
+
+        assert Path(first["json"]).stem == stamp
+        assert Path(second["json"]).stem == f"{stamp}_3"
+        assert all(first[k] != second[k] for k in ("json", "html", "xlsx"))
+        assert set(first["csv"]).isdisjoint(second["csv"])
+        for paths, hostname in ((first, "test-host"), (second, "second-test-host")):
+            report = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
+            assert report["system"]["hostname"] == hostname
+        assert partial.read_text(encoding="utf-8") == "synthetic prior export"
+
+
+def test_csv_neutralizes_risky_text_without_changing_numeric_values_or_json(tmp_path):
+    risky = [
+        "=sample", "+sample", "-sample", "@sample", "-1.25", "  =sample",
+        "\tsample", "\rsample", "\nsample", "\x01sample", " \tsample", "\uff1dsample",
+    ]
+    plain = ["sample", " sample", 'sample, "A"', "sample + notes"]
+    data = {
+        "devices": [{"name": text, "total_checks": 3, "last_latency_ms": -1.25} for text in risky + plain],
+        "connectivity": [{"error": "@sample"}],
+        "ports": [{"banner": "+sample"}],
+        "findings": [{"suggestions": ["- follow up", "Record outcome"]}],
+    }
+    sections = []
+    for path in write_csv(data, str(tmp_path), "Lab report.v1"):
+        with open(path, newline="", encoding="utf-8") as handle:
+            sections.append(list(csv.DictReader(handle)))
+    devices, connectivity, ports, findings = sections
+
+    assert [row["name"] for row in devices] == ["'" + text for text in risky] + plain
+    assert all(row["total_checks"] == "3" and row["last_latency_ms"] == "-1.25" for row in devices)
+    assert all(row["avg_latency_ms"] == "" for row in devices)
+    assert connectivity[0]["error"] == "'@sample"
+    assert ports[0]["banner"] == "'+sample"
+    assert findings[0]["suggestions"] == "'- follow up | Record outcome"
+
+    json_path = tmp_path / "synthetic.json"
+    write_json(data, str(json_path))
+    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    assert [row["name"] for row in parsed["devices"]] == risky + plain
+    assert parsed["devices"][0]["last_latency_ms"] == -1.25
+    assert parsed["connectivity"][0]["error"] == "@sample"
+    assert parsed["ports"][0]["banner"] == "+sample"
+    assert parsed["findings"][0]["suggestions"] == ["- follow up", "Record outcome"]
+
+
+def test_html_escapes_latency_text_and_preserves_numeric_labels():
+    latency = "readings <pending> & provisional"
+    rendered = render_html({
+        "summary": {"avg_latency_ms": latency},
+        "devices": [{"last_latency_ms": latency, "avg_latency_ms": latency}],
+        "connectivity": [
+            {"min_ms": latency, "avg_ms": latency, "max_ms": latency},
+            {"min_ms": 0.5, "avg_ms": "2.5", "max_ms": None},
+        ],
+    })
+
+    assert latency not in rendered
+    assert rendered.count("readings &lt;pending&gt; &amp; provisional") == 6
+    assert "<td>&lt;1 ms</td><td>2.5 ms</td><td>-</td>" in rendered
+
+
+def test_html_preserves_severity_text_with_safe_classes():
+    severity = 'Review "pending" <local>'
+    rendered = render_html({"findings": [{"severity": severity}, {"severity": "WARNING"}]})
+
+    assert severity not in rendered
+    assert (
+        '<li class="finding info"><h4><span class="pill info">'
+        'Review &quot;pending&quot; &lt;local&gt;</span>'
+    ) in rendered
+    assert '<li class="finding warning"><h4><span class="pill warn">WARNING</span>' in rendered
 
 
 class TestXlsxReport:
@@ -290,3 +427,25 @@ class TestXlsxReport:
         cell = workbook["Devices"]["A2"]
         assert cell.value == "=SUM(1+1)"
         assert cell.data_type == "s"
+
+    def test_summary_formula_like_values_stay_text(self, tmp_path):
+        path = tmp_path / "summary.xlsx"
+        write_xlsx({
+            "generator": {"version": "=sample-version"},
+            "system": {"hostname": "=test-host"},
+            "summary": {"total_devices": 2, "avg_latency_ms": "=pending"},
+            "network": {"primary": {"interface": "=test-adapter"}},
+        }, str(path))
+        summary = load_workbook(path)["Summary"]
+        cells = {label.value: value for label, value in summary.iter_rows(max_col=2)}
+
+        for label, text in {
+            "NetWatch version": "=sample-version",
+            "Hostname": "=test-host",
+            "Average latency (ms)": "=pending",
+            "Interface": "=test-adapter",
+        }.items():
+            assert cells[label].value == text
+            assert cells[label].data_type == "s"
+        assert cells["Total devices"].value == 2
+        assert cells["Total devices"].data_type == "n"

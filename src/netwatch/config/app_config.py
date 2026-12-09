@@ -3,10 +3,10 @@
 Configuration is resolved in this order (later sources override earlier):
 
 1. Built-in defaults (``netwatch/config/defaults.py``).
-2. ``.env`` file (optional, KEY=VALUE pairs, no third-party library).
-3. A JSON config file ``netwatch.json`` passed via ``--config`` or looked up
-   in the project root / current directory.
-4. Environment variables (NETWATCH_*).
+2. JSON from ``--config``, or ``netwatch.json`` in the project root then CWD.
+3. The project root's optional ``.env`` (bare keys or ``NETWATCH_`` keys;
+   the prefixed spelling takes precedence if both are set).
+4. Process environment variables (``NETWATCH_`` keys only).
 
 No secrets are stored by NetWatch; the ``.env``/``.env.example`` mechanism is
 provided for users who want to change logging levels, paths or thresholds.
@@ -19,12 +19,14 @@ import json
 import logging
 import os
 import re
-import sys
 from typing import Any, Dict, Optional
 
 from ..config.defaults import DEFAULT_CONFIG
 
-_ENV_KEY_RE = re.compile(r"^(?:NETWATCH_)?([A-Z_]+)=(.*)$")
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_DEVICE_NAMES = re.compile(
+    r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3]"
+)
 _SECTION_KEYS = {
     "LOG_LEVEL": ("app", "log_level"),
     "DATA_DIR": ("paths", "data_dir"),
@@ -71,30 +73,32 @@ def parse_env_file(path: str) -> Dict[str, str]:
     return values
 
 
-def _find_root_dir() -> str:
-    """Locate the project root (the directory that contains ``src/``).
-
-    The project root is preferred over the current working directory so that
-    data/log/report paths stay stable no matter where NetWatch is launched
-    from. Falls back to the CWD when the layout is unknown.
-    """
-    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    # here == <project>/src ; the project root is its parent.
-    project_root = os.path.dirname(here)
-    candidates = []
-    if os.path.isdir(project_root):
-        candidates.append(project_root)
-    candidates.append(os.getcwd())
-    for candidate in candidates:
+def _read_json_config(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as handle:
         try:
-            if os.path.isdir(candidate):
-                return candidate
-        except OSError:
-            continue
+            loaded = json.load(handle)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Invalid JSON in config file {path!r}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Config file {path!r} must contain a JSON object")
+    for section in DEFAULT_CONFIG:
+        if section in loaded and not isinstance(loaded[section], dict):
+            raise ValueError(f"Config section {section!r} in {path!r} must be a JSON object")
+    return loaded
+
+
+def _find_root_dir() -> str:
+    """Use the source checkout's root; installed packages use the CWD."""
+    source_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    project_root = os.path.dirname(source_dir)
+    if os.path.normcase(os.path.basename(source_dir)) == "src" and os.path.isfile(
+        os.path.join(project_root, "pyproject.toml")
+    ):
+        return project_root
     return os.getcwd()
 
 
-def _coerce(key: str, value: Any, current: Any) -> Any:
+def _coerce(value: str, current: Any) -> Any:
     """Coerce a string from .env/ENV into the right primitive type."""
     if isinstance(current, bool):
         return str(value).strip().lower() in ("1", "true", "yes", "on")
@@ -112,7 +116,12 @@ def _coerce(key: str, value: Any, current: Any) -> Any:
 
 
 class AppConfig:
-    """Immutable-ish application configuration with safe attribute access."""
+    """Application configuration with optional isolated inputs.
+
+    An explicit root limits JSON discovery to that root. An injected ``env``
+    replaces both dotenv and process inputs, using dotenv key rules; runtime
+    paths are then literal (no ambient variable or home expansion).
+    """
 
     def __init__(
         self,
@@ -120,46 +129,38 @@ class AppConfig:
         root_dir: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
     ) -> None:
-        self.root_dir: str = root_dir or _find_root_dir()
+        self.root_dir = os.path.abspath(root_dir if root_dir is not None else _find_root_dir())
         self.config_file: Optional[str] = None
-        raw: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+        self._expand_paths = env is None
 
-        # 1) Optional .env in the project root.
-        dotenv_path = os.path.join(self.root_dir, ".env")
-        env_values = env if env is not None else parse_env_file(dotenv_path)
-
-        # 2) Optional JSON config file.
-        json_values: Dict[str, Any] = {}
-        candidates = []
-        if config_file:
-            candidates.append(config_file)
+        json_values = {}
+        if config_file is not None:
+            json_values = _read_json_config(config_file)
+            self.config_file = os.path.abspath(config_file)
         else:
-            candidates.append(os.path.join(self.root_dir, "netwatch.json"))
-            candidates.append(os.path.join(os.getcwd(), "netwatch.json"))
-        for candidate in candidates:
-            if os.path.isfile(candidate):
+            candidates = [os.path.join(self.root_dir, "netwatch.json")]
+            if root_dir is None and self.root_dir != os.getcwd():
+                candidates.append(os.path.join(os.getcwd(), "netwatch.json"))
+            for candidate in candidates:
                 try:
-                    with open(candidate, "r", encoding="utf-8") as handle:
-                        loaded = json.load(handle)
-                    if isinstance(loaded, dict):
-                        json_values = loaded
-                        self.config_file = os.path.abspath(candidate)
-                        break
+                    json_values = _read_json_config(candidate)
+                except FileNotFoundError:
+                    continue
                 except (OSError, ValueError) as exc:
                     logger.warning("Ignoring invalid config file %s: %s", candidate, exc)
+                else:
+                    self.config_file = candidate
+                    break
 
-        # 3) Environment variables NETWATCH_* (highest precedence).
-        os_env = {k: v for k, v in os.environ.items() if k.startswith("NETWATCH_")}
-        for key, value in os_env.items():
-            env_values.setdefault(key.replace("NETWATCH_", ""), value)
-
-        # Apply JSON overrides.
-        raw = deep_merge(raw, json_values)
-
-        # Apply .env / environment overrides with type coercion.
+        raw = deep_merge(DEFAULT_CONFIG, json_values)
+        dotenv = parse_env_file(os.path.join(self.root_dir, ".env")) if env is None else env
+        process_env = os.environ if env is None else {}
         for key, (section, field) in _SECTION_KEYS.items():
-            if key in env_values:
-                raw[section][field] = _coerce(key, env_values[key], raw[section][field])
+            prefixed = f"NETWATCH_{key}"
+            for source, source_key in ((dotenv, key), (dotenv, prefixed), (process_env, prefixed)):
+                value = source.get(source_key)
+                if value is not None:
+                    raw[section][field] = _coerce(value, raw[section][field])
 
         self._data = raw
         self.resolve_paths()
@@ -181,13 +182,25 @@ class AppConfig:
     # -- path helpers ----------------------------------------------------------
     def _resolve(self, value: str) -> str:
         """Resolve a possibly-relative runtime path against the root dir."""
-        expanded = os.path.expanduser(os.path.expandvars(value))
-        if os.path.isabs(expanded):
-            return expanded
-        return os.path.normpath(os.path.join(self.root_dir, expanded))
+        if self._expand_paths:
+            value = os.path.expanduser(os.path.expandvars(value))
+        return os.path.abspath(os.path.join(self.root_dir, value))
+
+    def _devices_filename(self) -> str:
+        name = self.get("paths", "devices_file")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name.endswith((".", " "))
+            or _INVALID_FILENAME_CHARS.search(name)
+            or _WINDOWS_DEVICE_NAMES.fullmatch(name.split(".", 1)[0].rstrip(" ").upper())
+        ):
+            raise ValueError("paths.devices_file must be a safe filename within data_dir")
+        return name
 
     def resolve_paths(self) -> None:
         """Make path configuration entries absolute and create the folders."""
+        self._devices_filename()
         for key in ("data_dir", "log_dir", "report_dir"):
             value = str(self.get("paths", key, default=key))
             self._data["paths"][key] = self._resolve(value)
@@ -212,7 +225,7 @@ class AppConfig:
 
     @property
     def devices_path(self) -> str:
-        return os.path.join(self.data_dir, str(self.get("paths", "devices_file", default="devices.json")))
+        return os.path.join(self.data_dir, self._devices_filename())
 
     @property
     def log_file(self) -> str:

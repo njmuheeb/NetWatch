@@ -4,8 +4,8 @@ Run the interactive menu with ``python -m netwatch`` or use one of the
 script-style flags below for quick, non-interactive operations:
 
     python -m netwatch --info
-    python -m netwatch --check 8.8.8.8
-    python -m netwatch --troubleshoot 192.168.1.1
+    python -m netwatch --check 127.0.0.1
+    python -m netwatch --troubleshoot 127.0.0.1
     python -m netwatch --report --no-live
     python -m netwatch --monitor-cycles 2
 """
@@ -13,17 +13,14 @@ script-style flags below for quick, non-interactive operations:
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 from typing import List, Optional
 
 from . import __version__
 from .config.app_config import load_config
 from .core.activity import setup_logging
-from .monitoring.store import DeviceStore
+from .network.ports import parse_port_list
 from .network.validators import validate_target
-
-logger = logging.getLogger("netwatch.main")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -55,7 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PORT",
         action="append",
         dest="custom_ports",
-        help="custom port to include in the --ports check (repeatable)",
+        help="replace default ports with these TCP ports (repeatable; spaces or commas accepted)",
     )
     parser.add_argument(
         "--troubleshoot",
@@ -65,7 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report",
         action="store_true",
-        help="generate JSON/CSV/HTML reports for configured devices",
+        help="generate HTML, JSON, CSV, and XLSX reports for configured devices",
     )
     parser.add_argument(
         "--no-live",
@@ -76,14 +73,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--monitor-cycles",
         metavar="N",
         type=int,
-        default=0,
         help="run N monitoring cycles over the configured devices, then exit",
     )
     parser.add_argument(
         "--add-device",
         nargs=3,
         metavar=("NAME", "TARGET", "TYPE"),
-        help="add an authorized device (e.g. --add-device Router1 192.168.1.1 Router)",
+        help='add an authorized device (e.g. --add-device "Local Computer" 127.0.0.1 PC)',
     )
     parser.add_argument("--list-devices", action="store_true", help="list configured devices and exit")
     parser.add_argument("--remove-device", metavar="NAME", help="remove a device by name")
@@ -98,15 +94,51 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    config = load_config(config_file=args.config)
-    setup_logging(config)
+    if args.monitor_cycles is not None and args.monitor_cycles < 1:
+        print("--monitor-cycles must be a positive integer.", file=sys.stderr)
+        return 2
+    custom_ports = None
+    if args.custom_ports is not None:
+        if args.ports is None:
+            print("--port requires --ports.", file=sys.stderr)
+            return 2
+        try:
+            custom_ports = [port for text in args.custom_ports for port in parse_port_list(text)]
+        except ValueError as exc:
+            print(f"Invalid custom port list: {exc}", file=sys.stderr)
+            return 2
+    for target in (args.check, args.ports, args.troubleshoot):
+        if target is not None:
+            valid, reason = validate_target(target)
+            if not valid:
+                print(f"Invalid target: {reason}", file=sys.stderr)
+                return 2
+
+    try:
+        return _run(args, custom_ports)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+def _run(args: argparse.Namespace, custom_ports: Optional[List[int]]) -> int:
+    try:
+        config = load_config(config_file=args.config)
+        setup_logging(config)
+    except (ValueError, OSError) as exc:
+        print(f"Could not load configuration: {exc}", file=sys.stderr)
+        return 2
 
     if args.no_color:
         _disable_color()
 
     from .ui.app import NetWatchApp
 
-    app = NetWatchApp(config, cli_mode=True)
+    cli_mode = any((
+        args.info, args.add_device, args.list_devices, args.remove_device is not None,
+        args.check, args.ports, args.troubleshoot, args.report, args.monitor_cycles,
+    ))
+    app = NetWatchApp(config, cli_mode=cli_mode)
 
     # ------------------------------------------------------------------ info
     if args.info:
@@ -139,11 +171,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         app._print_device_list()
         return 0
 
-    if args.remove_device:
+    if args.remove_device is not None:
         removed = False
         for device in app.store.all():
             if device.name.lower() == args.remove_device.lower():
-                removed = app.store.remove(device.id)
+                try:
+                    removed = app.store.remove(device.id)
+                except ValueError as exc:
+                    print(f"Could not remove device: {exc}", file=sys.stderr)
+                    return 1
                 break
         if removed:
             print(f"Device removed: {args.remove_device}")
@@ -152,33 +188,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     # ---------------------------------------------------- single target ops
-    target = args.check or args.ports or args.troubleshoot
-    if target:
-        valid, reason = validate_target(target)
-        if not valid:
-            print(f"Invalid target: {reason}")
-            return 2
-
-    if args.check:
+    if args.check is not None:
         app.menu_connectivity(target=args.check)
         return 0
 
-    if args.ports:
-        custom = " ".join(args.custom_ports) if args.custom_ports else None
-        app.menu_ports(target=args.ports, custom_ports=custom)
-        return 0
+    if args.ports is not None:
+        return 0 if app.menu_ports(target=args.ports, custom_ports=custom_ports) else 2
 
-    if args.troubleshoot:
+    if args.troubleshoot is not None:
         app.menu_troubleshoot(target=args.troubleshoot)
         return 0
 
     # ---------------------------------------------------------------- report
     if args.report:
-        app.menu_report(run_live=not args.no_live)
-        return 0
+        return 0 if app.menu_report(run_live=not args.no_live) else 1
 
     # -------------------------------------------------------- monitor cycles
-    if args.monitor_cycles > 0:
+    if args.monitor_cycles is not None:
         return app.run_monitor_cli(cycles=args.monitor_cycles)
 
     # ---------------------------------------------------------- interactive

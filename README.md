@@ -1,402 +1,242 @@
 # NetWatch
 
-**Network Monitoring & Troubleshooting Toolkit** — a dependency-free,
-cross-platform (Windows + Linux) Python application that discovers local
-network information, tests connectivity, checks common services, monitors
-authorized devices, applies rule-based troubleshooting, and generates
-professional health reports.
+**Local network diagnostics and device monitoring for IT support.**
 
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue)
-![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey)
-![Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-0-green)
-![License](https://img.shields.io/badge/License-MIT-yellow)
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB)](pyproject.toml)
+[![MIT License](https://img.shields.io/badge/License-MIT-2f855a)](LICENSE)
 
----
+When a service stops responding, one ping cannot tell you whether the local
+configuration, name resolution, network path, or TCP listener is at fault.
+NetWatch gives a technician a consistent way to collect that evidence, track
+changes on a known device list, and hand off a point-in-time report.
 
-## Overview
+[Demo gallery](#screenshots--demo) | [Quick start](#quick-start) |
+[Architecture](#architecture) | [Verification](#testing-and-verification)
 
-NetWatch is a practical network monitoring application built for the
-day-to-day tasks of entry-level **Network Engineers**, **Network
-Technicians**, **IT Support** and **SOC / Infrastructure** teams:
+## Project Objectives
 
-* See your own machine's network identity (IP, subnet, gateway, DNS,
-  interfaces, MAC, OS).
-* Test any host you care about with **ping**, **DNS** and **port
-  checks**, with clear `ONLINE / OFFLINE / WARNING` results.
-* Maintain a list of authorized devices and **monitor them over time**
-  (status, latency, packet loss, uptime).
-* Run a **rule-based troubleshooting assistant** that explains what is
-  wrong and what to do next.
-* Export everything to **JSON / CSV / HTML / Excel (XLSX)** reports you can
-  attach to a ticket or present to a team.
+- Use IPv4 addressing, subnetting, gateways, and DNS to establish a baseline.
+- Keep ICMP reachability, packet loss, and TCP service reachability distinct.
+- Turn observations into troubleshooting steps, monitoring history, and a local
+  support report without automatic discovery, credentials, or a hosted service.
 
-Everything runs **locally**, uses **no paid services or API keys**, and needs
-just one lightweight dependency (`openpyxl`, for the Excel report).
+## Key Features
 
-## Problem Statement
-
-Junior network roles are expected to answer questions like:
-*"Why is the printer offline? Is the router responding? Is our web
-server actually serving HTTPS? Why is the connection to the file server
-so slow?"*
-
-Doing this manually means juggling `ipconfig`, `ping`, `nslookup`,
-`netstat`, port checks and notes — then writing a report. NetWatch wraps
-all of those fundamentals into one tool that *explains its reasoning*:
-it shows you the numbers, interprets them with explicit rules, and gives
-practical next steps. It is designed to demonstrate that you understand
-TCP/IP fundamentals, not to replace enterprise monitoring platforms.
-
-## Features
-
-| # | Feature | What it does |
-|---|---|---|
-| 1 | Network information | Local IP, subnet, gateway, DNS, interfaces, MAC, hostname, OS details |
-| 2 | Connectivity testing | Ping with packet-loss %, min/avg/max latency, DNS resolution, reverse DNS |
-| 3 | Port / service checking | 22 SSH, 23 Telnet, 25 SMTP, 53 DNS, 80 HTTP, 110 POP3, 143 IMAP, 443 HTTPS, 445 SMB, 3389 RDP + custom ports |
-| 4 | Device management | Add / edit / delete / test authorized devices with name, IP, type, description |
-| 5 | Network monitoring | Periodic checks tracking status, latency, failures, and uptime % |
-| 6 | Troubleshooting engine | Rule-based diagnosis with actionable suggestions |
-| 7 | Topology / device view | Simple logical view of your network |
-| 8 | Logging | Timestamped activity log with device / operation / result / error |
-| 9 | Report generation | JSON, CSV, styled HTML and native Excel (XLSX) exports |
-| 10 | Configuration | `netwatch.json` + `.env` + environment variables, no secrets |
-| 11 | Dashboard | Totals, online/offline/warning counts, average latency, recent failures |
-| 12 | Error handling | Graceful degradation on every platform/network failure |
+| Feature | What it shows |
+| --- | --- |
+| Local network inventory | Interfaces, IPv4 addressing, subnet calculations, gateway, configured DNS, and system information |
+| Connectivity test | Name resolution as applicable, ICMP replies, packet loss, and min/avg/max round-trip time |
+| TCP service check | Open, refused, or timed-out TCP connections on one explicit host, using common or custom ports |
+| Troubleshooting assistant | Severity-ranked findings and next steps based on DNS, ICMP, latency, loss, and conditional TCP/80 and TCP/443 checks |
+| Device monitoring | Manually configured devices, periodic ICMP checks, status and latency, and uptime as the share of successful checks |
+| Console views | Dashboard, logical device topology, activity history, and configuration summary |
+| Reporting | Self-contained HTML, JSON, four CSV tables, and an Excel workbook written with `openpyxl` |
 
 ## Screenshots / Demo
 
-```
-  NetWatch
-  Network Monitoring & Troubleshooting Toolkit  v1.0.0
-  --------------------------------------------------------------------------------------------
+These captures show actual Windows command output and a live HTML report for
+`Local Computer` at `127.0.0.1`. All demo probes stayed on loopback. Host and
+network identifiers were removed from the public copies. See the
+[capture notes](docs/screenshots.md) for results, scope, and reproduction steps.
 
-  Main menu
-   1) Dashboard
-   2) Network information
-   3) Connectivity test (ping)
-   4) Port / service check
-   5) Troubleshoot a target
-   6) Device management
-   7) Start monitoring
-   8) Topology / device view
-   9) View logs
-   A) Generate report
-   C) Configuration summary
-   0) Exit
-```
+![NetWatch interactive menu at the selection prompt](docs/screenshots/01-interactive-menu.png)
 
-Connectivity test output:
+<details>
+<summary>Network information, connectivity, TCP service check, and troubleshooting</summary>
 
-```
-  Target : 192.0.2.1  (ipv4)
-  DNS    : 192.0.2.1
-  Pinging 192.0.2.1 with 4 requests...
+![Local network inventory with identifying fields redacted](docs/screenshots/02-network-information.png)
 
-  Result : ONLINE
-  Packets   : 4/4 replies
-  Loss      : 0.0%
-  latency (ms) : min=1.0  avg=2.0  max=4.0
-```
+![Loopback connectivity check showing four ICMP replies and zero loss](docs/screenshots/03-connectivity-test.png)
 
-Troubleshooting output:
+![TCP port 8080 open on the temporary loopback listener](docs/screenshots/04-port-service-check.png)
 
-```
-  CRITICAL  DNS resolution failed
-  The hostname 'bad-host.invalid' could not be resolved to an IP address (NXDOMAIN).
-    - Check the DNS server configured on this machine.
-    - Try nslookup <hostname> / dig +short <hostname> to confirm the resolver answer.
-    - ...
-```
+![Troubleshooting findings separating ICMP reachability from TCP service availability](docs/screenshots/05-troubleshooting.png)
 
-Reports: generate a styled, self-contained HTML file you can open in any
-browser (see **Example Output** below).
+</details>
 
-## Architecture
+<details>
+<summary>Monitoring session and live HTML report</summary>
 
-```
-ui/ ─────────── console menu, dashboard, topology
-main.py ─────── CLI entry point
-reports/ ────── JSON / CSV / HTML / XLSX exporters
-troubleshooting/  rule engine + diagnostics orchestrator
-monitoring/ ── device store + periodic monitoring engine
-network/ ───── validators, DNS, ping, ports, interface info
-config/ core/ models/ utils/   infrastructure + shared types
-```
+![Two monitoring cycles for Local Computer and the console dashboard](docs/screenshots/06-monitoring-results.png)
 
-* Strict separation of UI, business logic, networking and reporting.
-* Pure parsing/rule functions with no I/O — fully unit-testable offline.
-* Detailed walkthrough: [`docs/architecture.md`](docs/architecture.md).
+![Live HTML report overview showing one online device and its connectivity results](docs/screenshots/07-report-overview.png)
 
-## Technologies Used
+![HTML network and interface details with identifying values redacted](docs/screenshots/08-report-network-details.png)
 
-* **Python 3.8+** (tested on 3.14) — standard library at its core
-  (`socket`, `ipaddress`, `subprocess`, `threading`, `concurrent.futures`,
-  `logging`, `csv`, `json`, `platform`, `argparse`) plus one small runtime
-  dependency, [`openpyxl`](https://pypi.org/project/openpyxl/), used only for
-  the Excel (`.xlsx`) report export.
-* Concepts demonstrated: **TCP/IP**, **IPv4**, **subnetting**, **DNS /
-  reverse DNS**, **ICMP**, **TCP ports**, **latency**, **packet loss**,
-  **network monitoring**, **troubleshooting**, **logging**, **thread
-  pools**, **cross-platform automation** (Windows `ipconfig`/`ping`,
-  Linux `ip`/`ping`), **Git/GitHub**.
-* Testing: **pytest** (dev-only dependency).
+</details>
+
+<details>
+<summary>Test results and VS Code project structure</summary>
+
+![Pytest summary: 237 passed on Windows with Python 3.14.11](docs/screenshots/09-test-results.png)
+
+![NetWatch packages and test files in the VS Code Explorer](docs/screenshots/10-project-structure.png)
+
+</details>
 
 ## Installation
 
-Requires **Python 3.8+** on Windows or Linux. No third-party runtime
-packages.
+Use Git, a Python virtual environment, a recent `pip`, and the system `ping`
+command. NetWatch declares **Python 3.8+**; use a currently maintained Python
+release for day-to-day work. On Linux, install your distribution's `ping` and
+`ip` tools for connectivity and full interface inventory. No elevation is
+needed for the project install.
 
 ```bash
-git clone https://github.com/yourusername/NetWatch.git
+git clone https://github.com/njmuheeb/NetWatch.git
 cd NetWatch
-python -m venv .venv
-# activate:
-#   Windows: .venv\Scripts\activate
-#   Linux:   source .venv/bin/activate
-
-# install the package (optional but recommended)
-pip install -e .
-
-# or run directly without installing (from the project root):
-#   Windows PowerShell:
-$env:PYTHONPATH = "src"
-#   Linux/macOS:
-export PYTHONPATH=src
 ```
 
-## Windows Setup
+### Windows PowerShell
 
 ```powershell
-cd NetWatch
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -e .
-netwatch --info
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m netwatch
 ```
 
-> If you see `Activate.ps1 cannot be loaded`, run PowerShell as
-> administrator once:
-> `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
-
-## Linux Setup
+### Linux
 
 ```bash
-cd NetWatch
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-netwatch --info
+.venv/bin/python -m pip install -e .
+.venv/bin/python -m netwatch
 ```
 
-> `ping` requires the OS `ping` tool (present on virtually every
-> distribution). No root/sudo privileges are needed.
+## Quick Start
 
-## Usage
+Use the virtual environment's interpreter in place of `python` if it isn't on
+your `PATH`. Start with `--help`, inspect local network settings with `--info`,
+and try loopback before checking an authorized device. Keep raw output private.
 
 ```bash
-# Interactive menu
-python -m netwatch
-
-# Show local network information and exit
+python -m netwatch --help
 python -m netwatch --info
-
-# Connectivity test (ping + DNS + reverse DNS)
-python -m netwatch --check 8.8.8.8
-python -m netwatch --check server.local
-
-# Port / service check on one host (add custom ports with --port)
-python -m netwatch --ports 192.168.1.1
-python -m netwatch --ports 192.168.1.1 --port 8080 --port 8443
-
-# Troubleshooting assistant
-python -m netwatch --troubleshoot 192.168.1.1
-
-# Manage the device list from the CLI
-python -m netwatch --add-device "Core Switch" 192.168.1.2 Switch
-python -m netwatch --list-devices
-python -m netwatch --remove-device "Core Switch"
-
-# Run N monitoring cycles, then exit (great for CI/demo)
-python -m netwatch --monitor-cycles 2
-
-# Generate reports (JSON + CSV + HTML + XLSX) with live checks
-python -m netwatch --report
-
-# Generate reports from stored metrics only (offline)
-python -m netwatch --report --no-live
+python -m netwatch --check 127.0.0.1
 ```
 
-## Network Monitoring Workflow
+## CLI Usage
 
-1. **Add devices** (menu 6): give each device a name, IP/hostname, type
-   (Router / Switch / Server / PC / Printer / Access Point / Firewall)
-   and a description.
-2. **Start monitoring** (menu 7): NetWatch probes every enabled device
-   on an interval (default 30 s) and prints a live status table.
-3. Each probe updates **status**, **latency**, **packet loss**, **uptime
-   %**, last success/failure timestamps and consecutive failures.
-4. Check the **Dashboard** (menu 1) for a summary: total/online/offline/
-   warning devices, average latency and recent failures.
-5. Export a **report** (menu A) to capture the current state.
+`python -m netwatch` opens the menu. The installed `netwatch` command runs the
+same entry point. Use `--help` for the full list of supported arguments.
 
-Monitoring is strictly limited to your own device list — NetWatch never
-discovers or probes arbitrary hosts.
+| Command | Purpose |
+| --- | --- |
+| `python -m netwatch --ports 127.0.0.1 --port 8080` | Check only TCP/8080. `OPEN` requires a local listener. |
+| `python -m netwatch --troubleshoot 127.0.0.1` | Check ICMP, then TCP/80 and TCP/443 if ICMP replies arrive. |
+| `python -m netwatch --list-devices` | Verify the active inventory before monitoring. |
+| `python -m netwatch --report --no-live` | Export stored device metrics without live device diagnostics. |
 
-## Troubleshooting Logic
+Explicit `--port` values replace the normal defaults. Invalid explicit ports
+are rejected instead of falling back to broader checks.
 
-The assistant runs **DNS → ping → web-port checks** for one target and
-applies explicit rules:
+## Troubleshooting Workflow
 
-| Situation | Finding |
-|---|---|
-| DNS fails (hostname) | Possible DNS problem → check resolver, `nslookup`, spelling |
-| DNS OK, ping fails | Offline / ICMP blocked / firewall — verify with a TCP test |
-| Ping OK, 443 closed | HTTPS service may be unavailable |
-| Latency ≥ 150 ms | Possible congestion, routing or Wi-Fi quality issue |
-| Latency ≥ 400 ms | Critical latency — run traceroute, check link saturation |
-| Packet loss > 0% | Unstable connection — cables, Wi-Fi interference, WAN |
-| HTTP open, HTTPS closed | Server may be serving plain HTTP only |
+1. **Establish a baseline.** Inspect local inventory (`2`) and use a
+   single-target connectivity check (`3`) to distinguish resolution from reachability.
+2. **Check the expected service.** Use the TCP check (`4`) and the troubleshooting
+   assistant (`5`) to narrow the problem and choose the next confirmation step.
+3. **Confirm the finding.** An open TCP port is not proof that the application
+   protocol works. A missed ICMP reply does not establish that a host is down.
+   Compare the findings with service configuration or local logs before acting.
 
-Each finding includes practical next steps. Full details:
-[`docs/troubleshooting.md`](docs/troubleshooting.md).
+See the [troubleshooting guide](docs/troubleshooting.md) for setup and common
+failure cases.
 
-## Security Considerations
+## Monitoring Workflow
 
-* **No arbitrary command execution**: ping is invoked with argument
-  lists, `shell=False`. Targets are validated (IPv4/hostname only) before
-  reaching the OS.
-* **Authorized targets only**: port checks require an explicit host; the
-  monitor only probes your device list. No scanning, exploitation,
-  evasion, or credential tools are included.
-* **No secrets**: zero API keys, no passwords. `.env` is optional tuning
-  and git-ignored.
-* **Safe files**: atomic writes, sanitized file names, HTML-escaped
-  reports.
-* Full review: [`docs/security.md`](docs/security.md).
-
-## Testing
+Use a [fresh runtime directory](docs/screenshots.md#reproduce-the-loopback-demo)
+for a demo, and confirm `--list-devices` contains only the intended entries.
+Monitoring and live reports use **every enabled entry**.
 
 ```bash
-pip install pytest
-python -m pytest tests -v
+python -m netwatch --add-device "Local Computer" 127.0.0.1 PC
+python -m netwatch --list-devices
+python -m netwatch --monitor-cycles 2
 ```
 
-78 tests covering:
+The menu equivalents are Device Management (`6`) and Start Monitoring (`7`).
+The default monitoring interval is 30 seconds. Use Dashboard (`1`) to review
+statuses, loss, and recent activity. Uptime is a ratio of successful checks.
 
-* IP / hostname / port validation (including malicious input)
-* ping output parsing (Windows + Linux sample output)
-* DNS helpers (mocked socket)
-* port states (open / closed / timeout)
-* interface parsers (Windows `ipconfig`, Linux `ip`)
-* device store CRUD, validation and persistence
-* monitoring metrics, status transitions and engine cycles (mocked ping)
-* troubleshooting rules (all decision branches)
-* report generation (JSON/CSV/HTML/XLSX) and HTML escaping
-* configuration precedence (defaults / JSON / .env / environment)
+## Report Generation
 
-No real network is required for the test suite — networking is mocked.
+Run `python -m netwatch --report` or choose Generate Report (`A`) in the menu.
+The default destination is `reports/`; open the HTML file locally. The live
+mode adds one troubleshooting pass per enabled device to the snapshot. With
+`--no-live`, no device probes run, but the report still includes local inventory.
 
-## Example Output
+| Format | Use |
+| --- | --- |
+| HTML | Read a self-contained summary, inventory, and available check details. |
+| JSON | Parse the complete structured snapshot. |
+| CSV | Import separate devices, connectivity, ports, and findings tables. |
+| XLSX | View the same evidence alongside a formatted summary in a workbook. |
 
-Sample of a generated HTML report (structure; your numbers will differ):
+## Architecture
 
-```
-NetWatch — Network Health Report
-Generated 2026-09-07T18:06:07 · NetWatch v1.0.0 · host Example-Host
+Python's standard library handles DNS, ICMP via the OS `ping` tool, TCP
+connections, configuration, and the core exports. `openpyxl` produces XLSX;
+`pytest` exercises the application and GitHub Actions runs the test matrix.
 
-[3 devices] [2 online] [1 offline] [0 warning] [avg latency 5.5 ms]
+| Layer | Responsibilities |
+| --- | --- |
+| `main.py`, `ui/` | Argument parsing, interactive menu, dashboard, and logical device view |
+| `network/` | Target validation, OS interface collection, DNS, system ping, and TCP connections |
+| `monitoring/`, `troubleshooting/` | Device persistence, periodic probes, metric aggregation, and pure diagnostic rules |
+| `reports/` | Assemble stored or live data and write JSON, CSV, HTML, and XLSX |
+| `config/`, `core/`, `models/`, `utils/` | Configuration, activity logging, typed results, and shared file helpers |
 
-System information
-  Hostname: Example-Host · OS: Windows 11 · Machine: AMD64
-Network information
-  IP 192.0.2.10 /24 · Gateway 192.0.2.1 · DNS 192.0.2.53
-
-Monitored devices
-  ONLINE   Gateway       192.0.2.1   Router    uptime 80%  avg 6.0 ms
-  ONLINE   Localhost     192.0.2.10        PC        uptime 80%  avg 0.0 ms
-  OFFLINE  Unreachable   198.51.100.10   Server    uptime 0%
-
-Connectivity results (live) · Port check results · Troubleshooting findings
-```
-
-Files written per run:
-
-```
-reports/netwatch_report_<timestamp>.json
-reports/netwatch_report_<timestamp>.html
-reports/netwatch_report_<timestamp>.xlsx
-reports/netwatch_report_<timestamp>_{devices,connectivity,ports,findings}.csv
+```text
+.github/workflows/   Automated test workflow
+docs/                Operator guides and screenshot gallery
+src/netwatch/        Application and report exporters
+tests/               Regression and unit tests
+pyproject.toml       Package, entry points, and test configuration
 ```
 
-## Project Structure
+The [architecture guide](docs/architecture.md) covers data flow, runtime paths,
+and configuration precedence.
 
+## Testing and Verification
+
+**Verified on Windows with Python 3.14.11: 237 tests passed.**
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest
 ```
-NetWatch/
-├── README.md
-├── LICENSE
-├── .gitignore
-├── .env.example
-├── requirements.txt
-├── pyproject.toml
-├── src/netwatch/
-│   ├── __init__.py        (package metadata)
-│   ├── __main__.py        (python -m netwatch)
-│   ├── main.py            (CLI entry point)
-│   ├── config/            (defaults, JSON/.env loading)
-│   ├── core/              (logging, activity log)
-│   ├── models/            (Device, PingResult, Finding, ...)
-│   ├── network/           (validators, DNS, ping, ports, info)
-│   ├── monitoring/        (device store, engine, dashboard stats)
-│   ├── troubleshooting/   (rule engine + assistant)
-│   ├── reports/           (JSON/CSV/HTML/XLSX generation)
-│   ├── ui/                (console menu, dashboard, topology)
-│   └── utils/             (safe JSON I/O, formatting)
-├── tests/                 (85 unit tests, offline)
-│   ├── test_network.py
-│   ├── test_monitoring.py
-│   ├── test_troubleshooting.py
-│   ├── test_reports.py
-│   └── test_config.py
-├── docs/                  (architecture, troubleshooting, security)
-├── data/                  (git-ignored device store)
-├── logs/                  (git-ignored logs, .gitkeep only)
-└── reports/               (git-ignored exports, .gitkeep only)
-```
+
+The tests exercise Windows and Linux parser fixtures, CLI input, device
+persistence, monitoring, and report safety without requiring a public target
+or real host inventory. The [test workflow](.github/workflows/tests.yml) runs
+dependency, compilation, and test checks on Windows and Linux.
+
+## Security and Privacy
+
+NetWatch accepts one explicit target or a manually managed device list. Target
+validation is not authorization. Use it only against systems you own or have
+permission to test. Reports, device state, and logs can contain private
+infrastructure data even when no live checks run. See the
+[security guide](docs/security.md) before sharing any output.
 
 ## Limitations
 
-* **ICMP-based monitoring only** — a host that blocks ICMP will be
-  reported offline (the troubleshooting guide explains how to interpret
-  this).
-* **No auto-discovery / topology discovery** — devices must be added
-  manually; the topology view is a logical representation.
-* **Simplified monitoring** — one probe (ping) per device per cycle;
-  no SNMP, no agent metrics, no historical database.
-* **Single-host port checks** — no multi-host sweep features (by design).
-* **English OS output required** for ping/`ipconfig` parsing (Linux
-  forces `LC_ALL=C`; localized Windows output may not parse).
-* **IPv4-first** — IPv6 targets are not supported.
-* Reports are point-in-time snapshots, not trend analysis.
+- Probe targets are IPv4 addresses or hostnames resolved to IPv4. Devices are
+  entered manually; the topology view does not discover hosts or physical links.
+- Monitoring is ICMP-based, not a guarantee of service availability. Reported
+  uptime is a check-success ratio, not continuous elapsed uptime.
+- Reports are snapshots, not a historical metrics database. NetWatch does not
+  implement SNMP, scheduled service mode, or alert delivery.
+- OS commands and their output matter. Localized Windows `ping` or `ipconfig`
+  output may not parse as expected.
 
-## Future Improvements
+## Future Enhancements
 
-* SQLite-backed metrics history with latency/loss trend charts.
-* Optional SMTP/email notifications on device state changes.
-* SNMP polling for devices that expose read-only MIBs.
-* IPv6 support in validation, DNS and interface collection.
-* Web UI dashboard (HTML report rendering is already in place).
-* Configurable scheduled monitoring with daemon/service mode.
-* Integration with Nmap only for **explicit, authorized** single-target
-  checks (opt-in).
+Possible extensions, not implemented today: historical latency trends,
+notifications on state changes, and IPv6 probe support.
 
-## Author
+## License and Attribution
 
-Built as a portfolio project for entry-level network engineering roles.
-Covers TCP/IP fundamentals, DNS, ICMP, TCP services, monitoring,
-troubleshooting, Python automation, logging and security-conscious
-design. Contributions, feedback and star-forks are welcome.
-
----
-
-**License:** MIT — see [`LICENSE`](LICENSE).
+[NetWatch Contributors](https://github.com/njmuheeb/NetWatch/graphs/contributors)
+maintain the project under the [MIT License](LICENSE).

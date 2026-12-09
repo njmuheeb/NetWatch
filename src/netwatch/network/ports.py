@@ -19,6 +19,7 @@ from typing import List, Optional
 
 from ..config.defaults import SERVICES
 from ..models.results import PORT_CLOSED, PORT_OPEN, PORT_TIMEOUT, PortResult
+from .validators import validate_port
 
 logger = logging.getLogger("netwatch.network.ports")
 
@@ -87,10 +88,31 @@ def _connect(host: str, port: int, timeout_sec: float) -> PortResult:
 def check_port(host: str, port: int, timeout_sec: Optional[float] = None) -> PortResult:
     """Check a single TCP port on ``host``."""
     timeout_sec = timeout_sec or 3.0
-    if not isinstance(port, int) or not 1 <= port <= 65535:
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         return PortResult(host=host, port=port, service="invalid", status=PORT_TIMEOUT,
                           detail="invalid port number")
     return _connect(host, port, timeout_sec)
+
+
+def is_valid_port_list(port_list: object) -> bool:
+    """Check that every entry in a nonempty port list is a valid TCP port."""
+    return (
+        isinstance(port_list, (list, tuple))
+        and bool(port_list)
+        and all(isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535 for p in port_list)
+    )
+
+
+def parse_port_list(text: str) -> List[int]:
+    """Parse explicit port numbers, rejecting invalid tokens and empty groups."""
+    parsed = []
+    for group in text.split(","):
+        for token in group.split() or ("",):
+            port = validate_port(token) if token.isascii() and token.isdecimal() else None
+            if port is None:
+                raise ValueError("enter TCP port numbers from 1 to 65535.")
+            parsed.append(port)
+    return parsed
 
 
 def check_ports(
@@ -99,16 +121,20 @@ def check_ports(
     timeout_sec: Optional[float] = None,
     port_names: Optional[dict] = None,
 ) -> List[PortResult]:
-    """Check each TCP port in ``ports`` (defaults to the common list)."""
-    if not ports:
-        ports = list(DEFAULT_PORT_LIST)
+    """Check the given ports, using common ports only when ``ports`` is None.
+
+    An empty list or a list with any invalid entry returns no results and
+    makes no connections.
+    """
+    if ports is None:
+        ports = DEFAULT_PORT_LIST
+    if not is_valid_port_list(ports):
+        return []
     timeout_sec = timeout_sec or 3.0
     if port_names is None:
         port_names = SERVICES
     results: List[PortResult] = []
     for port in ports:
-        if not isinstance(port, int) or not 1 <= port <= 65535:
-            continue
         result = _connect(host, port, timeout_sec)
         result.service = port_names.get(port, service_name(port))
         results.append(result)

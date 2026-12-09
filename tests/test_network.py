@@ -1,18 +1,17 @@
 """Unit tests for the networking layer.
 
-Everything here runs offline: ping output parsing, validators, DNS and
-port logic are tested with synthetic data / mocks. The only "real" I/O is
-a loopback TCP listener used to verify the open/closed port states.
+Everything here runs offline: ping output parsing, validators, DNS, TCP
+and local inventory are tested with synthetic data and mock runners.
 """
 
 import socket
-import subprocess
-import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from netwatch.network import dns_utils, ports, validators
+from netwatch.models.results import PortResult
+from netwatch.network import dns_utils, info, ping as ping_module, ports, validators
 from netwatch.network.info import (
     compute_ipv4_details,
     interfaces_from_windows,
@@ -191,14 +190,22 @@ class TestPingFunction:
         proc = SimpleNamespace(returncode=returncode, stdout=stdout)
         return lambda command: proc
 
-    def test_ping_online(self):
-        result = ping("192.168.1.1", executor=self._run(WIN_ONLINE))
+    @pytest.mark.parametrize("windows, output, count, avg, flags", [
+        (True, WIN_ONLINE, 4, 2, ["-n", "4", "-w", "2000"]),
+        (False, LINUX_ONLINE, 2, 11.0, ["-n", "-c", "2", "-W", "2"]),
+    ])
+    def test_ping_online(self, monkeypatch, windows, output, count, avg, flags):
+        monkeypatch.setattr(ping_module, "_WINDOWS", windows)
+        executor = Mock(side_effect=self._run(output))
+        result = ping(" 192.168.1.1 ", count=count, executor=executor)
         assert result.ok
         assert result.status == "ONLINE"
-        assert result.received == 4
-        assert result.avg_ms == 2
+        assert result.sent == result.received == count
+        assert result.avg_ms == avg
+        executor.assert_called_once_with(["ping", *flags, "192.168.1.1"])
 
-    def test_ping_offline(self):
+    def test_ping_offline(self, monkeypatch):
+        monkeypatch.setattr(ping_module, "_WINDOWS", True)
         result = ping("10.0.0.99", executor=self._run(WIN_OFFLINE, returncode=1))
         assert not result.ok
         assert result.status == "OFFLINE"
@@ -213,6 +220,15 @@ class TestPingFunction:
         assert result.status == "ERROR"
         assert "not found" in result.error
 
+    @pytest.mark.parametrize("target", ["", "not a hostname", "-invalid"])
+    def test_invalid_target_does_not_launch_ping(self, target):
+        executor = Mock(side_effect=AssertionError("unexpected ping invocation"))
+        result = ping(target, executor=executor)
+        assert result.status == "ERROR"
+        assert result.sent == 0
+        assert "valid IPv4 address or hostname" in result.error
+        executor.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # DNS helpers (socket mocked)
@@ -220,13 +236,16 @@ class TestPingFunction:
 class TestDns:
     def test_resolve_hostname_success(self, monkeypatch):
         infos = [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),  # duplicate
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.42", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.42", 0)),  # duplicate
         ]
         monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: infos)
+        set_timeout = Mock(side_effect=AssertionError("DNS must not change the default socket timeout"))
+        monkeypatch.setattr(socket, "setdefaulttimeout", set_timeout)
         result = dns_utils.resolve_hostname("example.com")
         assert result.resolved
-        assert result.addresses == ["93.184.216.34"]
+        assert result.addresses == ["192.0.2.42"]
+        set_timeout.assert_not_called()
 
     def test_resolve_hostname_failure(self, monkeypatch):
         def fail(*a, **k):
@@ -257,29 +276,36 @@ class TestDns:
         monkeypatch.setattr(socket, "gethostbyaddr", lambda *a, **k: ("router.local", [], []))
         assert dns_utils.reverse_lookup("192.168.1.1") == "router.local"
 
+    @pytest.mark.parametrize("address", ["127.0.0.1", " 127.22.33.44 ", "::1", "::ffff:127.0.0.1", "host.test"])
+    def test_reverse_lookup_skips_loopback_and_non_literals(self, monkeypatch, address):
+        resolver = Mock(side_effect=AssertionError("unexpected reverse resolution"))
+        monkeypatch.setattr(socket, "gethostbyaddr", resolver)
+        assert dns_utils.reverse_lookup(address) is None
+        resolver.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
-# Port checking (loopback TCP only, no external network)
+# Port checking (mocked TCP)
 # ---------------------------------------------------------------------------
 class TestPorts:
     class _FakeSocket:
-        """Simulates a TCP socket for deterministic closed/timeout states."""
+        """Simulates a TCP socket for deterministic connect outcomes."""
 
-        def __init__(self, family=None, kind=None, connect_error=None, connect_timeout=False):
+        def __init__(self, connect_error=None, connect_timeout=False):
             self._connect_error = connect_error
             self._connect_timeout = connect_timeout
-            self._connected = False
+            self.connect_address = None
             self._timeout = None
 
         def settimeout(self, value):
             self._timeout = value
 
         def connect(self, addr):
+            self.connect_address = addr
             if self._connect_timeout:
                 raise socket.timeout("timed out")
             if self._connect_error is not None:
                 raise self._connect_error
-            self._connected = True
 
         def recv(self, size):
             raise socket.timeout  # no banner in tests
@@ -287,34 +313,12 @@ class TestPorts:
         def close(self):
             pass
 
-    @pytest.fixture()
-    def open_port(self):
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.bind(("127.0.0.1", 0))
-        server.listen(1)
-        port = server.getsockname()[1]
-        stop = threading.Event()
-
-        def accept_loop():
-            server.settimeout(0.2)
-            while not stop.is_set():
-                try:
-                    conn, _ = server.accept()
-                    conn.close()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-
-        thread = threading.Thread(target=accept_loop, daemon=True)
-        thread.start()
-        yield port
-        stop.set()
-        server.close()
-
-    def test_open_port(self, open_port):
-        result = ports.check_port("127.0.0.1", open_port, timeout_sec=2)
+    def test_open_port(self, monkeypatch):
+        sock = self._FakeSocket()
+        monkeypatch.setattr(socket, "socket", Mock(return_value=sock))
+        result = ports.check_port("127.0.0.1", 8080, timeout_sec=2)
         assert result.status == "open"
+        assert sock.connect_address == ("127.0.0.1", 8080)
 
     def test_closed_port(self, monkeypatch):
         refused = OSError(socket.errno.ECONNREFUSED, "Connection refused")
@@ -342,11 +346,25 @@ class TestPorts:
         listed = ports.default_ports()
         assert 22 in listed and 443 in listed and 3389 in listed
 
-    def test_check_ports_returns_list(self, open_port):
-        results = ports.check_ports("127.0.0.1", [open_port, 443], timeout_sec=2)
-        assert len(results) == 2
-        by_port = {r.port: r for r in results}
-        assert by_port[open_port].status == "open"
+    def test_check_ports_returns_list(self, monkeypatch):
+        refused = OSError(socket.errno.ECONNREFUSED, "Connection refused")
+        sockets = [self._FakeSocket(), self._FakeSocket(connect_error=refused)]
+        monkeypatch.setattr(socket, "socket", Mock(side_effect=sockets))
+        results = ports.check_ports("127.0.0.1", [8080, 443], timeout_sec=2)
+        assert [(result.port, result.status) for result in results] == [(8080, "open"), (443, "closed")]
+        assert [sock.connect_address for sock in sockets] == [("127.0.0.1", 8080), ("127.0.0.1", 443)]
+
+    @pytest.mark.parametrize("port_list", [[], [443, 0], [True], ["443"], [65536]])
+    def test_invalid_api_port_list_probes_nothing(self, monkeypatch, port_list):
+        connect = Mock(side_effect=AssertionError("unexpected TCP probe"))
+        monkeypatch.setattr(ports, "_connect", connect)
+        assert ports.check_ports("127.0.0.1", port_list) == []
+        connect.assert_not_called()
+
+    def test_omitted_api_port_list_uses_defaults(self, monkeypatch):
+        connect = Mock(side_effect=lambda host, port, timeout: PortResult(host=host, port=port))
+        monkeypatch.setattr(ports, "_connect", connect)
+        assert [r.port for r in ports.check_ports("127.0.0.1")] == ports.default_ports()
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +443,39 @@ class TestInterfaceParsers:
     def test_compute_ipv4_details_invalid(self):
         details = compute_ipv4_details("not-an-ip", "255.255.255.0")
         assert details["prefix"] is None
+
+    @pytest.mark.parametrize("command_output, address, gateway", [
+        (None, None, None),
+        (
+            "Ethernet adapter Test:\n"
+            "   IPv4 Address. . . : 192.0.2.42(Preferred)\n"
+            "   Default Gateway . : 192.0.2.1\n",
+            "192.0.2.42", "192.0.2.1",
+        ),
+    ])
+    def test_windows_inventory_never_guesses_unknown_fields(self, monkeypatch, command_output, address, gateway):
+        run = Mock(return_value=command_output)
+        monkeypatch.setattr(info, "_WINDOWS", True)
+        monkeypatch.setattr(info, "_run", run)
+        monkeypatch.setattr(info, "platform", SimpleNamespace(**{
+            key: lambda: "synthetic" for key in ("system", "release", "version", "machine", "processor", "python_version")
+        }))
+        monkeypatch.setattr(socket, "gethostname", lambda: "fixture-host")
+        network_call = Mock(side_effect=AssertionError("inventory must not open sockets or resolve addresses"))
+        for name in ("socket", "getaddrinfo", "gethostbyaddr"):
+            monkeypatch.setattr(socket, name, network_call)
+
+        gathered = info.collect_network_info()
+
+        run.assert_called_once_with(["ipconfig", "/all"])
+        network_call.assert_not_called()
+        assert gathered.local_ip == address
+        assert gathered.gateway == gateway
+        assert gathered.dns_servers == []
+        assert (gathered.netmask, gathered.prefix, gathered.network_address, gathered.broadcast) == (None,) * 4
+
+    def test_inventory_ignores_stdout_from_failed_command(self, monkeypatch):
+        monkeypatch.setattr(info, "_WINDOWS", False)
+        process = SimpleNamespace(stdout=IPCONFIG_SAMPLE, returncode=1)
+        monkeypatch.setattr(info.subprocess, "run", Mock(return_value=process))
+        assert info._run(["ipconfig", "/all"]) is None

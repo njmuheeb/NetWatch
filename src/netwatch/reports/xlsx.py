@@ -11,9 +11,10 @@ interchangeable.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from openpyxl import Workbook
+from openpyxl.cell import Cell
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -66,6 +67,13 @@ def write_xlsx(data: Dict[str, Any], path: str) -> None:
     workbook.save(path)
 
 
+def _write_cell(sheet: Worksheet, row: int, column: int, value: Any) -> Cell:
+    cell = sheet.cell(row=row, column=column, value=value)
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+    return cell
+
+
 def _fill_summary(sheet: Worksheet, data: Dict[str, Any]) -> None:
     """Render the cover sheet: generator info, totals, system/network facts."""
     generator = data.get("generator", {})
@@ -81,7 +89,7 @@ def _fill_summary(sheet: Worksheet, data: Dict[str, Any]) -> None:
         ("Hostname", data.get("system", {}).get("hostname")),
     ]:
         sheet.cell(row=row, column=1, value=label)
-        sheet.cell(row=row, column=2, value=_na(value))
+        _write_cell(sheet, row, 2, _na(value))
         row += 1
 
     section, row = _summary_block(sheet, row + 1, "Device totals")
@@ -94,7 +102,7 @@ def _fill_summary(sheet: Worksheet, data: Dict[str, Any]) -> None:
         ("Average latency (ms)", summary.get("avg_latency_ms")),
     ]:
         sheet.cell(row=row, column=1, value=label)
-        sheet.cell(row=row, column=2, value=_na(value))
+        _write_cell(sheet, row, 2, _na(value))
         row += 1
 
     section, row = _summary_block(sheet, row + 1, "Local network")
@@ -115,7 +123,7 @@ def _fill_summary(sheet: Worksheet, data: Dict[str, Any]) -> None:
         ("DNS servers", ", ".join(primary.get("dns_servers") or []) or None),
     ]:
         sheet.cell(row=row, column=1, value=label)
-        sheet.cell(row=row, column=2, value=_na(value))
+        _write_cell(sheet, row, 2, _na(value))
         row += 1
 
     sheet.column_dimensions["A"].width = 24
@@ -139,16 +147,11 @@ def _fill_table(
     for row_index, record in enumerate(rows, start=2):
         for column, field in enumerate(fields, start=1):
             value = record.get(field)
-            cell = sheet.cell(
-                row=row_index, column=column,
-                value=("" if value is None else value),
-            )
+            cell = _write_cell(sheet, row_index, column, "" if value is None else value)
             if field in ("status", "severity"):
                 font = _STATUS_FONTS.get(str(value).upper())
                 if font is not None:
                     cell.font = font
-            if isinstance(value, str) and value.startswith("="):
-                cell.data_type = "s"
 
     _autosize(sheet, len(fields), len(rows))
     sheet.freeze_panes = "A2"

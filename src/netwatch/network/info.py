@@ -73,7 +73,7 @@ class NetInfo:
 # ---------------------------------------------------------------------------
 # Pure parsers (testable without a live OS)
 # ---------------------------------------------------------------------------
-def compute_ipv4_details(ip: str, netmask: str) -> dict:
+def compute_ipv4_details(ip: str, netmask: Optional[str]) -> dict:
     """Compute network address, broadcast and prefix from an IP + netmask."""
     try:
         net = ipaddress.IPv4Network(f"{ip}/{netmask}", strict=False)
@@ -85,15 +85,11 @@ def compute_ipv4_details(ip: str, netmask: str) -> dict:
             "broadcast": str(net.broadcast_address),
         }
     except (ValueError, TypeError):
-        try:
-            addr = ipaddress.IPv4Address(ip)
-        except ValueError:
-            addr = None
         return {
             "address": ip,
-            "netmask": netmask,
+            "netmask": None,
             "prefix": None,
-            "network": str(addr) if addr else None,
+            "network": None,
             "broadcast": None,
         }
 
@@ -156,12 +152,14 @@ def interfaces_from_windows(records: List[dict]) -> List[dict]:
     for record in records:
         fields = record.get("fields", {})
         ipv4 = []
-        for raw_ip in fields.get("IPv4 Address", []):
-            ip = _clean_windows_value(raw_ip)
-            if not ip:
+        addresses = fields.get("IPv4 Address", [])
+        masks = fields.get("Subnet Mask", [])
+        for index, raw_ip in enumerate(addresses):
+            try:
+                ip = str(ipaddress.IPv4Address(_clean_windows_value(raw_ip)))
+            except ValueError:
                 continue
-            mask_raw = fields.get("Subnet Mask", [""])[0]
-            mask = _clean_windows_value(mask_raw) or "255.255.255.0"
+            mask = _clean_windows_value(masks[index]) if len(masks) == len(addresses) else None
             details = compute_ipv4_details(ip, mask)
             ipv4.append(details)
         if not ipv4 and not fields.get("Physical Address") and not fields.get("DNS Servers"):
@@ -248,8 +246,11 @@ def _run(cmd: List[str], timeout: float = 5.0) -> Optional[str]:
             cmd, capture_output=True, text=True, shell=False,
             timeout=timeout, env=env, creationflags=creationflags, check=False,
         )
+        if proc.returncode != 0:
+            logger.debug("Command %s exited with status %s", cmd[0], proc.returncode)
+            return None
         return proc.stdout or ""
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         logger.debug("Command %s failed: %s", cmd[0], exc)
         return None
 
@@ -373,20 +374,6 @@ def _linux_dns() -> List[str]:
     return servers
 
 
-def _guess_host_ip() -> Optional[str]:
-    """UDP-connect trick to learn the 'default route' source IP (no packets sent)."""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(1)
-        try:
-            sock.connect(("8.8.8.8", 80))
-            return sock.getsockname()[0]
-        finally:
-            sock.close()
-    except OSError:
-        return None
-
-
 def collect_network_info() -> NetInfo:
     """Collect all local network information with graceful degradation."""
     info = NetInfo()
@@ -432,23 +419,10 @@ def collect_network_info() -> NetInfo:
         info.mac = primary.get("mac")
         if not info.gateway:
             info.gateway = primary.get("gateway")
-    elif _WINDOWS:
-        # Fall back to the UDP trick for the local IP.
-        guessed = _guess_host_ip()
-        if guessed:
-            info.local_ip = guessed
-            mask = "255.255.255.0"
-            details = compute_ipv4_details(guessed, mask)
-            info.netmask = details["netmask"]
-            info.prefix = details["prefix"]
-            info.network_address = details["network"]
 
     if not info.gateway and not _WINDOWS:
         route_text = _read_file("/proc/net/route") or ""
         info.gateway = _linux_proc_fallback_gateway(route_text)
-
-    if not info.dns_servers and info.gateway:
-        info.dns_servers = [info.gateway]
 
     return info
 

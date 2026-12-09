@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from .. import __version__
 from ..config.app_config import AppConfig
@@ -61,33 +60,37 @@ class NetWatchApp:
             ("C", "Configuration summary", self.menu_config),
             ("0", "Exit", None),
         ]
-        while True:
-            print(banner)
-            print(style("  Main menu", bold=True))
-            for key, label, _action in options:
-                print(f"   {style(key, color=_CYAN, bold=True)}) {label}")
-            print()
-            try:
+        try:
+            while True:
+                print(banner)
+                print(style("  Main menu", bold=True))
+                for key, label, _action in options:
+                    print(f"   {style(key, color=_CYAN, bold=True)}) {label}")
+                print()
                 choice = ask("Select an option", hint="type the number/letter and press Enter")
-            except (EOFError, KeyboardInterrupt):
-                choice = None
-            if not choice:
-                continue
-            choice = choice.strip().lower()
-            if choice in ("0", "q", "quit", "exit"):
-                print(style("Goodbye. Stay safe on the network!", _CYAN))
-                return 0
-            for key, _label, action in options:
-                if choice == key.lower() and action is not None:
-                    try:
-                        action()
-                    except KeyboardInterrupt:
-                        print(style("\n  Cancelled.", _YELLOW))
-                    except Exception as exc:
-                        logger.exception("Menu action failed")
-                        print(style(f"  Unexpected error: {exc}", _RED))
-                    input("\n  Press Enter to continue...")
-                    break
+                if not choice:
+                    continue
+                choice = choice.lower()
+                if choice in ("0", "q", "quit", "exit"):
+                    print(style("Goodbye. Stay safe on the network!", _CYAN))
+                    return 0
+                for key, _label, action in options:
+                    if choice == key.lower() and action is not None:
+                        try:
+                            action()
+                        except EOFError:
+                            raise
+                        except Exception as exc:
+                            logger.exception("Menu action failed")
+                            print(style(f"  Unexpected error: {exc}", _RED))
+                        input("\n  Press Enter to continue...")
+                        break
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print(style("\n  Cancelled.", _YELLOW))
+            return 130
 
     def _banner(self) -> str:
         name = style("NetWatch", color="\x1b[36m", bold=True)
@@ -128,7 +131,8 @@ class NetWatchApp:
             print(style("  (Interface listing unavailable on this system)", _YELLOW))
         for iface in gathered.interfaces:
             ipv4 = ", ".join(
-                f"{i.get('address')}/{i.get('prefix')}" for i in iface.get("ipv4", [])
+                f"{i['address']}/{i['prefix']}" if i.get("prefix") is not None else i["address"]
+                for i in iface.get("ipv4", [])
             )
             mac = iface.get("mac") or "-"
             gw = f"  gw={iface.get('gateway')}" if iface.get("gateway") else ""
@@ -200,7 +204,9 @@ class NetWatchApp:
         return result
 
     # ------------------------------------------------------------- ports
-    def menu_ports(self, target: Optional[str] = None, custom_ports: Optional[str] = None) -> None:
+    def menu_ports(
+        self, target: Optional[str] = None, custom_ports: Optional[Union[str, List[int]]] = None,
+    ) -> bool:
         print(style("  TCP port / service check", bold=True))
         print(hline("-", W))
         print(style(
@@ -209,38 +215,39 @@ class NetWatchApp:
         if target is None:
             target = ask("Enter IP address or hostname to check")
         if not target:
-            return
+            return False
         valid, reason = validators.validate_target(target)
         if not valid:
             print(style(f"  {reason}", _RED))
-            return
-        default_ports = list(self.config.get("network", "default_ports", default=ports.DEFAULT_PORT_LIST))
-        print(
-            "  Default services: "
-            + ", ".join(f"{p}/{SERVICES.get(p, '?')}" for p in default_ports)
-        )
-        port_list = default_ports
+            return False
+        default_ports = self.config.get("network", "default_ports", default=ports.DEFAULT_PORT_LIST)
+        defaults_valid = ports.is_valid_port_list(default_ports)
+        if custom_ports is None and defaults_valid:
+            print("  Default services: " + ", ".join(f"{p}/{SERVICES.get(p, '?')}" for p in default_ports))
         if custom_ports is None and not self._cli_mode:
             custom_ports = ask(
                 "Use custom ports? (leave empty for defaults, or e.g. 80 443 8080)",
-                hint="space-separated TCP ports",
+                hint="space- or comma-separated TCP ports",
             )
-        if custom_ports:
-            parsed = []
-            for token in custom_ports.replace(",", " ").split():
-                port = validators.validate_port(token)
-                if port is None:
-                    print(style(f"  Ignoring invalid port: {token}", _YELLOW))
-                else:
-                    parsed.append(port)
-            if parsed:
-                port_list = parsed
+        if custom_ports is None:
+            if not defaults_valid:
+                print(style("  Configured default ports must be a nonempty list of valid TCP ports.", _RED))
+                return False
+            port_list = default_ports
+        else:
+            try:
+                port_list = ports.parse_port_list(custom_ports) if isinstance(custom_ports, str) else custom_ports
+            except ValueError:
+                port_list = []
+            if not ports.is_valid_port_list(port_list):
+                print(style("  Invalid custom port list: enter TCP port numbers from 1 to 65535.", _RED))
+                return False
 
         timeout = float(self.config.get("network", "tcp_timeout_sec", default=3.0))
         probe_ip = _resolve_for_probe(target)
         if probe_ip is None:
             print(style("  DNS resolution failed - cannot check ports.", _RED))
-            return
+            return False
         print(f"\n  Checking {style(target, bold=True)} ({probe_ip}) ...\n")
         results = ports.check_ports(probe_ip, port_list, timeout_sec=timeout)
         print(_port_table(results))
@@ -249,6 +256,7 @@ class NetWatchApp:
         opened = [r for r in results if r.status == "open"]
         if not opened:
             print(style("  No open services found among the checked ports.", _YELLOW))
+        return True
 
     # --------------------------------------------------------- troubleshooting
     def menu_troubleshoot(self, target: Optional[str] = None) -> None:
@@ -448,7 +456,12 @@ class NetWatchApp:
             return
         if not ask_yes_no(f"Delete {device.name} ({device.ip})?", default=False):
             return
-        if self.store.remove(device.id):
+        try:
+            removed = self.store.remove(device.id)
+        except ValueError as exc:
+            print(style(f"  Could not remove device: {exc}", _RED))
+            return
+        if removed:
             self.activity.record(device.name, "delete-device", "OK", "")
             print(style("  Device removed.", _GREEN))
         else:
@@ -471,7 +484,10 @@ class NetWatchApp:
         except Exception as exc:
             print(style(f"  Probe failed: {exc}", _RED))
             return
-        self.store.save()
+        try:
+            self.store.save()
+        except ValueError as exc:
+            print(style(f"  Could not save device results: {exc}", _RED))
         print(f"  Status : {colored_status(result.status)}")
         _print_ping_metrics(result)
 
@@ -484,11 +500,24 @@ class NetWatchApp:
             return
         interval = int(self.config.get("monitoring", "interval_sec", default=30))
         print(style("\n  Monitoring session", bold=True))
+        print()
+        cycles = ask(
+            "Run how many cycles? (empty = run until Ctrl+C)",
+            hint=f"interval is {interval}s per cycle",
+        )
+        cycles_int = None
+        if cycles is not None:
+            try:
+                cycles_int = int(cycles)
+            except ValueError:
+                cycles_int = 0
+            if cycles_int < 1:
+                print(style("  The cycle count must be a positive integer.", _RED))
+                return
         print(style(
             f"  Probing {len(enabled)} device(s) every {interval} seconds. "
             "Press Ctrl+C to stop.", dim=True
         ))
-        print()
         engine = MonitorEngine(
             self.store,
             interval_sec=interval,
@@ -498,24 +527,15 @@ class NetWatchApp:
             loss_warn_pct=float(self.config.get("monitoring", "packet_loss_warn_pct", default=20)),
             activity=self.activity,
         )
-        cycles = ask(
-            "Run how many cycles? (empty = run until Ctrl+C)",
-            hint=f"interval is {interval}s per cycle",
-        )
-        cycles_int = None
-        if cycles:
-            try:
-                cycles_int = int(cycles)
-            except ValueError:
-                print(style("  Invalid number - running until stopped.", _YELLOW))
         try:
             engine.run(cycles=cycles_int, on_cycle=self._monitor_callback)
         except KeyboardInterrupt:
-            print(style("\n  Stopping monitoring...", _YELLOW))
             engine.stop()
-        finally:
-            self.store.save()
-            self._monitor_summary()
+            raise
+        except ValueError as exc:
+            print(style(f"  Monitoring stopped: {exc}", _RED))
+            return
+        self._monitor_summary()
 
     def _monitor_callback(self, cycle: int, _results: List[PingResult]) -> None:
         devices = [d for d in self.store.all() if d.enabled]
@@ -538,6 +558,9 @@ class NetWatchApp:
 
     def run_monitor_cli(self, cycles: int = 1) -> int:
         """Run a fixed number of monitoring cycles (non-interactive / CI use)."""
+        if type(cycles) is not int or cycles < 1:
+            print(style("  The cycle count must be a positive integer.", _RED))
+            return 2
         enabled = [d for d in self.store.all() if d.enabled]
         if not enabled:
             print(style("  No enabled devices to monitor.", _YELLOW))
@@ -556,8 +579,14 @@ class NetWatchApp:
             loss_warn_pct=float(self.config.get("monitoring", "packet_loss_warn_pct", default=20)),
             activity=self.activity,
         )
-        completed = engine.run(cycles=cycles, on_cycle=self._monitor_callback)
-        self.store.save()
+        try:
+            completed = engine.run(cycles=cycles, on_cycle=self._monitor_callback)
+        except KeyboardInterrupt:
+            engine.stop()
+            raise
+        except ValueError as exc:
+            print(style(f"  Monitoring stopped: {exc}", _RED))
+            return 1
         self._monitor_summary()
         return 0 if completed == cycles else 2
 
@@ -646,7 +675,7 @@ class NetWatchApp:
             print(style("  (no diagnostic log file yet)", _YELLOW))
 
     # --------------------------------------------------------------- reports
-    def menu_report(self, run_live: Optional[bool] = None) -> None:
+    def menu_report(self, run_live: Optional[bool] = None) -> bool:
         print(style("  Generate network health report", bold=True))
         print(hline("-", W))
         if run_live is None:
@@ -667,21 +696,25 @@ class NetWatchApp:
                 self.store,
                 activity=self.activity,
                 run_live=run_live,
-            )
+            ) or {}
         except Exception as exc:
             logger.exception("Report generation failed")
             print(style(f"  Report generation failed: {exc}", _RED))
-            return
+            return False
+        csv_paths = paths.get("csv")
+        written = [path for path in csv_paths if path] if isinstance(csv_paths, list) else []
+        written.extend(paths[key] for key in ("json", "html", "xlsx") if paths.get(key))
+        if not written:
+            print(style("  Report generation failed: no outputs were written.", _RED))
+            return False
         print(style("  Report written to:", _GREEN))
-        for path in paths.get("csv", []) if isinstance(paths.get("csv"), list) else []:
+        for path in written:
             print(f"    {path}")
-        for key in ("json", "html", "xlsx"):
-            if paths.get(key):
-                print(f"    {paths[key]}")
         print(style(
             "  Tip: open the .html file in a browser for a styled dashboard view.",
             dim=True,
         ))
+        return True
 
     # ---------------------------------------------------------------- config
     def menu_config(self) -> None:
@@ -748,17 +781,17 @@ def _fmt_ms(value) -> str:
     return f"{value:.1f}"
 
 
-def _summarize_subnet(ip: str, netmask: str) -> List[tuple]:
+def _summarize_subnet(ip: str, netmask: Optional[str]) -> List[tuple]:
     """Compute usable-host details for the local subnet (educational output)."""
     try:
         import ipaddress
 
         network = ipaddress.IPv4Network(f"{ip}/{netmask}", strict=False)
-        hosts = list(network.hosts())
-        first = str(hosts[0]) if hosts else "-"
-        last = str(hosts[-1]) if hosts else "-"
+        reserved_per_end = int(network.prefixlen < 31)
+        first = network.network_address + reserved_per_end
+        last = network.broadcast_address - reserved_per_end
         total = network.num_addresses
-        usable = max(total - 2, 0) if network.prefixlen < 31 else total
+        usable = total - 2 * reserved_per_end
         return [
             ("Subnet (CIDR)", f"{network.network_address}/{network.prefixlen}"),
             ("Usable host range", f"{first} - {last}"),
@@ -766,7 +799,7 @@ def _summarize_subnet(ip: str, netmask: str) -> List[tuple]:
             ("Usable host addresses", str(usable)),
             ("Address class", str(_class_of(ip))),
         ]
-    except Exception:
+    except ValueError:
         return []
 
 
@@ -806,7 +839,7 @@ def _port_table(results: List) -> str:
     header = f"  {'PORT':<6} {'SERVICE':<16} {'STATE':<12} {'DETAIL/BANNER'}"
     out = [header, style("  " + hline("-", W - 2), dim=True)]
     for result in results:
-        detail = result.banner or result.detail or ""
+        detail = "".join(c for c in (result.banner or result.detail or "") if c.isprintable())
         out.append(
             f"  {str(result.port):<6} {result.service[:15]:<16} "
             f"{colored_status(result.status.upper()):<12} {detail[:70]}"

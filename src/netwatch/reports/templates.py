@@ -29,6 +29,7 @@ h2{font-size:1.2rem;margin:28px 0 10px;color:var(--accent);
 .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px}
 .card .n{font-size:1.8rem;font-weight:700}
 .card .l{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
+.table-scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse;background:var(--panel);
       border:1px solid var(--border);border-radius:10px;overflow:hidden;font-size:.9rem}
 th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--border)}
@@ -140,8 +141,9 @@ def render_html(data: Dict[str, Any]) -> str:
         if iface_rows:
             iface_table = (
                 "<h2>Network interfaces</h2>"
+                '<div class="table-scroll">'
                 "<table><tr><th>Interface</th><th>MAC</th><th>IPv4 / prefix</th><th>IPv6</th></tr>"
-                + "".join(iface_rows) + "</table>"
+                + "".join(iface_rows) + "</table></div>"
             )
         return (
             "<h2>System information</h2>"
@@ -164,8 +166,8 @@ def render_html(data: Dict[str, Any]) -> str:
                 f'<td class="mono">{_esc(dev.get("ip"))}</td>'
                 f'<td>{_esc(dev.get("device_type"))}</td>'
                 f'<td>{_esc(dev.get("uptime_pct"))}%</td>'
-                f'<td class="mono">{_fmt_ms(dev.get("last_latency_ms"))}</td>'
-                f'<td class="mono">{_fmt_ms(dev.get("avg_latency_ms"))}</td>'
+                f'<td class="mono">{_esc(_fmt_ms(dev.get("last_latency_ms")))}</td>'
+                f'<td class="mono">{_esc(_fmt_ms(dev.get("avg_latency_ms")))}</td>'
                 f'<td class="mono">{_esc(dev.get("last_packet_loss_pct"))}</td>'
                 f'<td>{_esc(dev.get("total_checks"))}</td>'
                 f'<td class="mono muted">{_esc(dev.get("last_check") or "-")}</td>'
@@ -173,11 +175,12 @@ def render_html(data: Dict[str, Any]) -> str:
             )
         return (
             "<h2>Monitored devices</h2>"
+            '<div class="table-scroll">'
             "<table><tr><th>Status</th><th>Name</th><th>Target (IP/host)</th><th>Type</th>"
             "<th>Uptime</th><th>Last latency</th><th>Avg latency</th><th>Last loss</th>"
             "<th>Checks</th><th>Last check</th></tr>"
             + "".join(rows)
-            + "</table>"
+            + "</table></div>"
         )
 
     def connectivity_html() -> str:
@@ -192,18 +195,19 @@ def render_html(data: Dict[str, Any]) -> str:
                 f'<td>{_esc(item.get("host"))}</td>'
                 f'<td class="mono">{_esc(item.get("resolved_ip") or item.get("host"))}</td>'
                 f'<td>{_esc(item.get("received"))}/{_esc(item.get("sent"))}</td>'
-                f'<td>{_fmt_ms(item.get("min_ms"))}</td>'
-                f'<td>{_fmt_ms(item.get("avg_ms"))}</td>'
-                f'<td>{_fmt_ms(item.get("max_ms"))}</td>'
+                f'<td>{_esc(_fmt_ms(item.get("min_ms")))}</td>'
+                f'<td>{_esc(_fmt_ms(item.get("avg_ms")))}</td>'
+                f'<td>{_esc(_fmt_ms(item.get("max_ms")))}</td>'
                 f'<td>{_esc(item.get("packet_loss_pct"))}%</td>'
                 f'<td class="muted">{_esc(item.get("error") or "-")}</td>'
                 "</tr>"
             )
         return (
             "<h2>Connectivity results (live)</h2>"
+            '<div class="table-scroll">'
             "<table><tr><th>Status</th><th>Device</th><th>Resolved</th><th>Replies</th>"
             "<th>Min</th><th>Avg</th><th>Max</th><th>Loss</th><th>Error</th></tr>"
-            + "".join(rows) + "</table>"
+            + "".join(rows) + "</table></div>"
         )
 
     def ports_html() -> str:
@@ -223,8 +227,9 @@ def render_html(data: Dict[str, Any]) -> str:
             )
         return (
             "<h2>Port check results</h2>"
+            '<div class="table-scroll">'
             "<table><tr><th>State</th><th>Host</th><th>Port</th><th>Service</th><th>Banner</th></tr>"
-            + "".join(rows) + "</table>"
+            + "".join(rows) + "</table></div>"
         )
 
     def findings_html() -> str:
@@ -233,11 +238,14 @@ def render_html(data: Dict[str, Any]) -> str:
             return "<h2>Troubleshooting findings</h2><p class='muted'>No issues were identified for the targets tested.</p>"
         parts = []
         for item in items:
-            severity = str(item.get("severity", "INFO")).lower()
+            severity = item.get("severity")
+            severity_class = str(severity).lower()
+            if severity_class not in ("critical", "warning", "info"):
+                severity_class = "info"
             suggestions = "".join(f"<li>{_esc(s)}</li>" for s in item.get("suggestions", []))
             parts.append(
-                f'<li class="finding {severity}">'
-                f'<h4>{_pill(item.get("severity"))} &nbsp;{_esc(item.get("title"))} '
+                f'<li class="finding {severity_class}">'
+                f'<h4>{_pill(severity)} &nbsp;{_esc(item.get("title"))} '
                 f'<span class="muted">- {_esc(item.get("target"))}</span></h4>'
                 f'<p>{_esc(item.get("detail"))}</p>'
                 f'<ul>{suggestions}</ul>'

@@ -176,24 +176,20 @@ def ask(
     validator: Optional[Callable[[str], object]] = None,
     hint: str = "",
     required: bool = False,
-    allow_cancel: bool = True,
 ) -> Optional[str]:
     """Ask the user for input with optional validation.
 
     * An empty answer returns ``default`` when provided, else None.
     * ``validator`` receives the trimmed string; returning a truthy value
       means valid (the return value is ignored).
-    * Cancelling (empty input when required) returns None.
+    * A required answer without a default is re-prompted if blank.
+    * EOF and Ctrl+C propagate to the menu, rather than accepting a default.
     """
     while True:
         suffix = f" [{default}]" if default else ""
         if hint:
             print(style(f"  {hint}", dim=True))
-        try:
-            raw = input(f"{prompt}{suffix}: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return None
+        raw = input(f"{prompt}{suffix}: ").strip()
         if not raw:
             if default is not None:
                 return default

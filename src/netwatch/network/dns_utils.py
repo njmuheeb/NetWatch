@@ -1,36 +1,28 @@
 """DNS helpers built on the ``socket`` standard-library module.
 
-Resolution is deliberately blocking and simple. For hosts that are IPv4
-literals the reverse lookup (PTR) is attempted but failures are treated as
-informational, never fatal.
+Resolution is deliberately blocking and OS-managed. Reverse lookups are
+informational and skipped entirely for numeric loopback addresses.
 """
 
 from __future__ import annotations
 
-import logging
+import ipaddress
 import socket
 from typing import List, Optional
 
 from ..models.results import DnsResult
 from .validators import validate_ipv4
 
-logger = logging.getLogger("netwatch.network.dns")
-
 
 def resolve_hostname(host: str, timeout_sec: float = 3.0) -> DnsResult:
     """Resolve ``host`` (hostname) to its IPv4 addresses.
 
-    Only hostnames are resolved here. Callers validate targets first so raw
-    IP literals never reach the resolver.
+    Callers validate hostnames first. ``timeout_sec`` is retained for callers,
+    but the system resolver controls its own timeout.
     """
     result = DnsResult(target=host)
     try:
-        old_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(timeout_sec)
-        try:
-            infos = socket.getaddrinfo(host.strip(), None, socket.AF_INET, socket.SOCK_STREAM)
-        finally:
-            socket.setdefaulttimeout(old_timeout)
+        infos = socket.getaddrinfo(host.strip(), None, socket.AF_INET, socket.SOCK_STREAM)
         addresses: List[str] = []
         for info in infos:
             ip = info[4][0]
@@ -52,17 +44,20 @@ def resolve_hostname(host: str, timeout_sec: float = 3.0) -> DnsResult:
 def reverse_lookup(ip: str, timeout_sec: float = 3.0) -> Optional[str]:
     """Perform a reverse DNS (PTR) lookup for an IP literal.
 
-    Returns the hostname when found, otherwise None. Never raises.
+    Return None for invalid input, lookup failure, or a loopback address.
+    Loopback does not reach the OS resolver and does not produce a synthetic
+    hostname. For other addresses the OS, not ``timeout_sec``, controls timing.
     """
+    if not isinstance(ip, str):
+        return None
     try:
-        old_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(timeout_sec)
-        try:
-            hostname, _, _ = socket.gethostbyaddr(ip.strip())
-        finally:
-            socket.setdefaulttimeout(old_timeout)
-        return hostname
-    except (socket.herror, socket.gaierror, OSError, ValueError):
+        address = ipaddress.ip_address(ip.strip())
+        mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
+        if address.is_loopback or (mapped is not None and mapped.is_loopback):
+            return None
+        hostname, _, _ = socket.gethostbyaddr(str(address))
+        return hostname or None
+    except (OSError, ValueError):
         return None
 
 

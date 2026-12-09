@@ -1,108 +1,74 @@
 # NetWatch - Security Review
 
-NetWatch is a **monitoring tool for authorized networks only**. This
-document is both a review of the current code and the security contract
-the project commits to.
+Run NetWatch only against devices and services you own or have permission to
+test. The application validates target syntax, not authorization. A reachable
+address or public service is not permission to check unrelated TCP ports.
 
-> NetWatch contains NO scanning automation, NO exploitation features,
-> NO credential attacks, NO stealth/evasion techniques and NO code that
-> attempts to bypass security controls. It only performs checks against
-> targets the user explicitly types in or stores in the device list.
+## Probe scope
 
-## 1. Input validation
+| Operation | Network behavior |
+| --- | --- |
+| Connectivity check | Resolves a hostname to IPv4 or attempts reverse DNS for a non-loopback IPv4 literal, then pings one address. Loopback uses no PTR lookup. Other lookups use the OS resolver. |
+| TCP service check | Connects to one explicit host on ten common ports by default. A valid custom list replaces the defaults; invalid explicit lists are rejected. A successful connection may read a short banner. |
+| Troubleshooting | Runs DNS and ICMP checks, then tries TCP/80 and TCP/443 only if a ping reply arrives. It does not send application requests or authenticate. |
+| Monitoring | Sends periodic ICMP requests to enabled entries in the device store. There is no subnet discovery or host sweep. |
+| Reporting | Live mode runs troubleshooting for every enabled device. `--no-live` skips those device checks, but both modes collect local inventory. |
 
-All user input that reaches the OS networking layer is validated by
-`src/netwatch/network/validators.py`:
+Inventory collection reads local OS configuration. It does not probe listed
+gateways or DNS servers or select a route to a public endpoint. A report with
+`--no-live` still contains that inventory and is not anonymized.
 
-* Targets must be a syntactically valid **IPv4 address** or **hostname**.
-  URLs, paths, CIDR blocks, IP ranges, whitespace-separated commands and
-  shell metacharacters are rejected.
-* Ports must be integers in `1..65535`.
-* Device names, descriptions and types are length-limited and type-checked
-  at the `DeviceStore` layer.
-* Every menu entry point re-validates before running a check - there is
-  no place where an unvalidated string can reach the OS.
+## Application safeguards
 
-## 2. No arbitrary command execution
+- Target validation accepts IPv4 addresses or hostnames, not URLs, CIDR blocks,
+  or command strings. TCP port values are restricted to `1..65535`.
+- NetWatch invokes the system `ping` with an argument list, not through a
+  shell. The ping helper caps request counts; monitoring uses a bounded worker
+  pool, and TCP connects and banner reads have timeouts.
+- Device and report filenames are single components. Configurable directory
+  roots are intentional; point them only at directories you control.
+- Device JSON is replaced atomically. Damaged inventories are not overwritten
+  and a failed CRUD write is reported rather than advertised as saved.
+- HTML escapes displayed report values. XLSX stores leading `=` strings as
+  text; CSV prefixes spreadsheet-like or control-leading text cells with an
+  apostrophe. JSON retains the original value. These safeguards do not
+  anonymize output or guarantee safe interpretation by every spreadsheet
+  import tool.
+- Diagnostics and HTML rendering need no hosted accounts or API keys. The
+  installed package uses `openpyxl` for XLSX; `pytest` is a test dependency.
 
-* The `ping` tool is invoked with `subprocess.run([...])` using an
-  **argument list and `shell=False`** - never a shell string.
-* The only variable in the argument list is the validated target; ping
-  flags are fixed constants.
-* No other subprocess invocations take user-controlled input.
+## Private artifacts
 
-## 3. Explicit, authorized targets only
+| Default path | What can be sensitive |
+| --- | --- |
+| `data/devices.json` | Device names, targets, IDs, descriptions, and monitoring history |
+| `logs/netwatch.log`, `logs/netwatch_activity.csv` | Target names or addresses, operation results, errors, and local paths |
+| `reports/netwatch_report_*` | Host and interface inventory, device details, measurements, and sometimes service banners |
+| Pytest temporary directories | Device and report fixtures; the suite uses synthetic inventory |
 
-* Port checks require an explicit host. NetWatch never iterates subnets,
-  discovers hosts, or probes ranges.
-* Device monitoring only touches entries in the user-managed
-  `data/devices.json`.
-* There is no port *scanning* in the offensive sense: checks are a
-  bounded list of well-known ports (or explicit custom ports) on one host.
+Git ignores default runtime paths, `.env` variants, and the root
+`netwatch.json`. It cannot cover arbitrary custom output directories, already
+tracked files, pasted output, or screenshots. Use private paths for a demo with
+`NETWATCH_DATA_DIR`, `NETWATCH_LOG_DIR`, and `NETWATCH_REPORT_DIR`.
 
-## 4. No destructive operations
+## Known limits
 
-NetWatch performs read-only operations:
+The device store, logs, and reports are local files, not encrypted storage.
+Reports are independent files, not an atomic bundle; a failed export may leave
+partial output. A port check does not authenticate a service. An operator must
+vet targets, protect runtime directories and exports, and check findings before
+taking action. This is a source and publication review, not a penetration test.
 
-* ICMP echo requests (ping),
-* DNS queries,
-* single TCP connections (no data is sent beyond a banner read),
-* local file reads/writes.
+## Publishing checklist
 
-There is no traffic injection, no packet crafting, no DoS behaviour.
+1. Keep the raw source files private. Make a new copy with hostnames, adapter
+   names, MACs, real IP addresses and derived ranges, gateway and DNS details,
+   usernames, personal paths, account details, and sensitive banners removed.
+2. Capture only the redacted output. Keep the address bar, terminal working
+   directory, unrelated tabs, accounts, and desktop notifications out of frame.
+3. Review the rendered pixels and any image metadata before sharing. If sharing
+   an HTML copy, inspect its source and title as well. Do not include the raw
+   JSON, CSV, workbook, device store, or logs alongside it.
 
-## 5. Secrets
-
-* NetWatch has no secrets. No passwords, tokens or API keys exist in the
-  codebase.
-* `.env.example` documents optional tuning variables only.
-* `.gitignore` excludes `.env` and runtime data/logs from version control.
-* The config loader has no credentials handling.
-
-## 6. Safe file handling
-
-* Device state and reports are written **atomically** (temp file +
-  rename) to prevent corruption (`utils/json_io.py`).
-* `safe_filename()` strips anything outside `[A-Za-z0-9._-]` before user
-  data is used in file names, preventing path traversal.
-* Report HTML **escapes every dynamic value** (`html.escape`) - device
-  names or hostnames cannot inject markup or script into reports.
-* CSV generation uses the standard `csv` module, which quotes values
-  correctly.
-
-## 7. Error messages do not leak secrets
-
-* Errors are sanitized: subprocess errors show only the exception type,
-  ping errors are friendly descriptions, DNS errors are categorized
-  (NXDOMAIN vs timeout).
-* Raw stack traces go to the local log file, not to the terminal.
-
-## 8. Dependencies
-
-* **Zero runtime dependencies** - Python 3.8+ standard library only.
-* Development/test dependency: `pytest` only.
-* No third-party networking or scraping libraries are imported.
-
-## 9. DoS / resource limits
-
-* Ping counts are capped (1-20 per test).
-* Monitoring uses a bounded thread pool (default 5 workers).
-* Per-reply and TCP connect timeouts are enforced everywhere.
-* Report generation is limited to the devices in the store.
-
-## 10. Confirmed by tests
-
-The following are covered by the automated test suite:
-
-* `validate_target` rejects URLs, paths, CIDR blocks, command separators.
-* Port checks only accept `1..65535`.
-* HTML reports escape `<script>` injection.
-* Atomic writes survive corrupt input files.
-* Monitoring only touches store devices.
-
-## Responsibilities of the operator
-
-* Only run NetWatch against networks you are **authorized** to test.
-* Keep `data/`, `logs/` and generated reports out of public repositories
-  (`.gitignore` handles this by default).
-* Review `netwatch.json`/`.env` before committing any custom configuration.
+See [the capture notes](screenshots.md) for how these steps were applied to the
+portfolio demo.
